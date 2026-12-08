@@ -4,15 +4,35 @@ from starlette.testclient import TestClient
 
 from weclapp_mcp.app import build_app, load_settings
 
-
-class FakeClient:
-    async def request(self, *a, **k):
-        return {"result": []}
+VALID = {"tok-aaaaaaaa", "tok-bbbbbbbb"}
 
 
-@pytest.fixture
-def app():
-    return build_app(FakeClient(), bearer="good-token", host="micfil.remote-native.com", write_enabled=False)
+class Weclapp:
+    """Stands in for the weclapp API: accepts VALID tokens, records every call."""
+
+    def __init__(self, status_for_unknown=401, down=False, no_rights=False):
+        self.calls = []
+        self.unknown = status_for_unknown
+        self.down = down
+        self.no_rights = no_rights
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        token = request.headers.get("AuthenticationToken")
+        self.calls.append((request.url.path, token))
+        if self.down:
+            return httpx.Response(503, text="down")
+        if self.no_rights:
+            return httpx.Response(403, json={"detail": "no rights"})
+        if token not in VALID:
+            return httpx.Response(self.unknown, json={"detail": "invalid token"})
+        return httpx.Response(200, json={"result": 3})
+
+
+def make_app(weclapp=None, **kw):
+    weclapp = weclapp or Weclapp()
+    http = httpx.AsyncClient(transport=httpx.MockTransport(weclapp))
+    app = build_app("acme", host="micfil.remote-native.com", write_enabled=False, http=http, **kw)
+    return app, weclapp
 
 
 INIT = {
@@ -22,65 +42,120 @@ INIT = {
 H = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
 
 
-def test_health_is_open(app):
+def auth(token):
+    return {**H, "authorization": f"Bearer {token}"}
+
+
+def post(app, headers, body=INIT):
+    with TestClient(app, base_url="http://localhost") as c:
+        return c.post("/mcp", json=body, headers=headers)
+
+
+def test_health_is_open():
+    app, weclapp = make_app()
     with TestClient(app) as c:
         assert c.get("/healthz").status_code == 200
+    assert weclapp.calls == []
 
 
-@pytest.mark.parametrize("hdr", [{}, {"authorization": "Bearer wrong"}, {"authorization": "Basic good-token"}, {"authorization": "Bearer "}])
-def test_mcp_requires_exact_bearer(app, hdr):
+@pytest.mark.parametrize("hdr", [
+    {}, {"authorization": "Bearer "}, {"authorization": "Basic tok-aaaaaaaa"},
+    {"authorization": "Bearer short"}, {"authorization": "Bearer tok aaaaaaaa"},
+    {"authorization": "Bearer " + "x" * 300},
+])
+def test_malformed_credentials_are_rejected_without_calling_weclapp(hdr):
+    app, weclapp = make_app()
+    r = post(app, {**H, **hdr})
+    assert r.status_code == 401
+    assert r.headers["www-authenticate"] == "Bearer"
+    assert weclapp.calls == []
+
+
+def test_token_weclapp_does_not_accept_is_rejected():
+    app, weclapp = make_app()
+    assert post(app, auth("tok-unknown1")).status_code == 401
+    assert weclapp.calls == [("/webapp/api/v2/party/count", "tok-unknown1")]
+
+
+def test_token_without_rights_is_still_accepted():
+    app, _ = make_app(Weclapp(no_rights=True))
+    assert post(app, auth("tok-aaaaaaaa")).status_code == 200
+
+
+def test_weclapp_outage_is_503_not_401():
+    app, _ = make_app(Weclapp(down=True))
+    assert post(app, auth("tok-aaaaaaaa")).status_code == 503
+
+
+def test_valid_token_initializes():
+    app, _ = make_app()
+    r = post(app, auth("tok-aaaaaaaa"))
+    assert r.status_code == 200
+    assert "weclapp" in r.text
+
+
+def test_validated_token_is_cached():
+    app, weclapp = make_app()
     with TestClient(app, base_url="http://localhost") as c:
-        r = c.post("/mcp", json=INIT, headers={**H, **hdr})
-        assert r.status_code == 401
+        for i in range(3):
+            c.post("/mcp", json={**INIT, "id": i}, headers=auth("tok-aaaaaaaa"))
+    assert len([x for x in weclapp.calls if x[1] == "tok-aaaaaaaa"]) == 1
 
 
-def test_mcp_with_token_initializes(app):
+def test_validation_attempts_are_rate_limited():
+    app, weclapp = make_app(max_validations_per_minute=3)
     with TestClient(app, base_url="http://localhost") as c:
-        r = c.post("/mcp", json=INIT, headers={**H, "authorization": "Bearer good-token"})
-        assert r.status_code == 200
-        assert "weclapp" in r.text
+        codes = [c.post("/mcp", json=INIT, headers=auth(f"tok-bad-{i:04d}")).status_code for i in range(5)]
+    assert codes == [401, 401, 401, 429, 429]
+    assert len(weclapp.calls) == 3
 
 
-def test_other_paths_404(app):
+def test_each_user_calls_weclapp_with_their_own_token():
+    app, weclapp = make_app()
+    call = {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "weclapp_count", "arguments": {"entity": "party"}}}
+    with TestClient(app, base_url="http://localhost") as c:
+        for tok in ("tok-aaaaaaaa", "tok-bbbbbbbb", "tok-aaaaaaaa"):
+            r = c.post("/mcp", headers=auth(tok), json=call)
+            assert r.json()["result"]["isError"] is False
+    # one validation call per new token, then one tool call per request, each with the caller's own token
+    assert [t for _, t in weclapp.calls] ==["tok-aaaaaaaa", "tok-aaaaaaaa", "tok-bbbbbbbb", "tok-bbbbbbbb", "tok-aaaaaaaa"]
+
+
+def test_other_paths_404():
+    app, _ = make_app()
     with TestClient(app) as c:
-        assert c.get("/admin", headers={"authorization": "Bearer good-token"}).status_code == 404
+        assert c.get("/admin", headers=auth("tok-aaaaaaaa")).status_code == 404
 
 
-def test_settings_require_secrets(monkeypatch):
-    for k in ("WECLAPP_TENANT", "WECLAPP_TOKEN", "MCP_BEARER_TOKEN"):
+def test_end_to_end_tools_list_and_bad_entity():
+    app, _ = make_app()
+    with TestClient(app, base_url="http://localhost") as c:
+        r = c.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=auth("tok-aaaaaaaa"))
+        names = {t["name"] for t in r.json()["result"]["tools"]}
+        assert names == {"weclapp_entities", "weclapp_fields", "weclapp_list", "weclapp_get", "weclapp_count"}
+        r = c.post("/mcp", headers=auth("tok-aaaaaaaa"), json={"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                   "params": {"name": "weclapp_list", "arguments": {"entity": "../x"}}})
+        assert r.json()["result"]["isError"] is True
+
+
+def test_settings_require_tenant(monkeypatch):
+    monkeypatch.delenv("WECLAPP_TENANT", raising=False)
+    with pytest.raises(SystemExit):
+        load_settings()
+
+
+def test_settings_reject_bad_tenant(monkeypatch):
+    monkeypatch.setenv("WECLAPP_TENANT", "evil.example.com/x")
+    with pytest.raises(SystemExit):
+        load_settings()
+
+
+def test_settings_need_no_secrets_and_default_read_only(monkeypatch):
+    for k in ("WECLAPP_TOKEN", "MCP_BEARER_TOKEN", "WECLAPP_WRITE"):
         monkeypatch.delenv(k, raising=False)
-    with pytest.raises(SystemExit):
-        load_settings()
-
-
-def test_settings_reject_short_bearer(monkeypatch):
     monkeypatch.setenv("WECLAPP_TENANT", "acme")
-    monkeypatch.setenv("WECLAPP_TOKEN", "t")
-    monkeypatch.setenv("MCP_BEARER_TOKEN", "short")
-    with pytest.raises(SystemExit):
-        load_settings()
-
-
-def test_settings_ok_defaults_read_only(monkeypatch):
-    monkeypatch.setenv("WECLAPP_TENANT", "acme")
-    monkeypatch.setenv("WECLAPP_TOKEN", "t")
-    monkeypatch.setenv("MCP_BEARER_TOKEN", "x" * 32)
-    monkeypatch.delenv("WECLAPP_WRITE", raising=False)
     s = load_settings()
     assert s.write_enabled is False and s.tenant == "acme"
     monkeypatch.setenv("WECLAPP_WRITE", "1")
     assert load_settings().write_enabled is True
-
-
-def test_end_to_end_tools_list_and_call_over_http(app):
-    auth = {**H, "authorization": "Bearer good-token"}
-    with TestClient(app, base_url="http://localhost") as c:
-        r = c.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=auth)
-        names = {t["name"] for t in r.json()["result"]["tools"]}
-        assert names == {"weclapp_entities", "weclapp_fields", "weclapp_list", "weclapp_get", "weclapp_count"}
-        r = c.post("/mcp", headers=auth, json={"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                   "params": {"name": "weclapp_count", "arguments": {"entity": "party"}}})
-        assert "result" in r.text
-        r = c.post("/mcp", headers=auth, json={"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                   "params": {"name": "weclapp_list", "arguments": {"entity": "../x"}}})
-        assert r.json()["result"]["isError"] is True

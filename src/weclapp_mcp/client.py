@@ -1,10 +1,11 @@
 """Thin async client for the weclapp REST API v2."""
 import asyncio
 import re
+from contextvars import ContextVar
 
 import httpx
 
-_TENANT = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+TENANT = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _RETRY = {429, 502, 503, 504}
 
 
@@ -17,7 +18,7 @@ class WeclappError(Exception):
 class WeclappClient:
     def __init__(self, tenant: str, token: str, http: httpx.AsyncClient | None = None,
                  retries: int = 3, backoff: float = 1.0):
-        if not _TENANT.match(tenant or ""):
+        if not TENANT.match(tenant or ""):
             raise ValueError("tenant must be the weclapp sub-domain (lowercase letters, digits, '-')")
         self._base = f"https://{tenant}.weclapp.com/webapp/api/v2"
         self._token = token
@@ -31,7 +32,7 @@ class WeclappClient:
     async def request(self, method: str, path: str, params: dict | None = None, json: dict | None = None):
         url = self._base + path
         headers = {"AuthenticationToken": self._token, "Accept": "application/json"}
-        resp = None
+        resp: httpx.Response | None = None
         for attempt in range(self._retries):
             try:
                 resp = await self._http.request(method, url, params=params, json=json, headers=headers)
@@ -40,6 +41,7 @@ class WeclappClient:
             if resp.status_code not in _RETRY or attempt == self._retries - 1:
                 break
             await asyncio.sleep(self._backoff * 2**attempt)
+        assert resp is not None
         if resp.status_code >= 400:
             detail = resp.text
             try:
@@ -52,6 +54,30 @@ class WeclappClient:
             return resp.json()
         except ValueError:
             return {"text": resp.text[:2000]}
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+
+# The caller's own weclapp token for the request being served; set by the ASGI layer.
+current_token: ContextVar[str | None] = ContextVar("weclapp_token", default=None)
+
+
+class UserClient:
+    """Calls weclapp with the token of whoever is making the current request (nothing is stored)."""
+
+    def __init__(self, tenant: str, http: httpx.AsyncClient | None = None, retries: int = 3, backoff: float = 1.0):
+        self._tenant = tenant
+        self._http = http or httpx.AsyncClient(timeout=60)
+        self._retries = retries
+        self._backoff = backoff
+
+    async def request(self, method: str, path: str, params: dict | None = None, json: dict | None = None):
+        token = current_token.get()
+        if not token:
+            raise WeclappError(401, "no weclapp token on this request")
+        client = WeclappClient(self._tenant, token, http=self._http, retries=self._retries, backoff=self._backoff)
+        return await client.request(method, path, params=params, json=json)
 
     async def aclose(self) -> None:
         await self._http.aclose()

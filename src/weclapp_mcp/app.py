@@ -1,44 +1,94 @@
-"""ASGI app: bearer auth in front of the MCP endpoint, open /healthz, everything else 404."""
-import hmac
+"""ASGI app: every user brings their own weclapp token as the bearer token; /healthz is open, the rest is 404.
+
+The token is checked once against weclapp (cached by hash for a few minutes), kept only for the duration of the
+request and used for all weclapp calls of that request. Nothing is stored or logged.
+"""
+import hashlib
 import os
+import re
 import sys
+import time
+from collections import deque
 from dataclasses import dataclass
 
+import httpx
 from starlette.responses import PlainTextResponse
 
-from .client import WeclappClient
+from .client import TENANT, UserClient, WeclappClient, WeclappError, current_token
 from .server import build_server
+
+_TOKEN = re.compile(r"^[A-Za-z0-9._~+/=-]{8,200}$")
+_CACHE_SECONDS = 300
 
 
 @dataclass
 class Settings:
     tenant: str
-    token: str
-    bearer: str
     write_enabled: bool
     host: str
 
 
 def load_settings() -> Settings:
     env = os.environ
-    missing = [k for k in ("WECLAPP_TENANT", "WECLAPP_TOKEN", "MCP_BEARER_TOKEN") if not env.get(k)]
-    if missing:
-        sys.exit(f"missing environment variables: {', '.join(missing)}")
-    if len(env["MCP_BEARER_TOKEN"]) < 32:
-        sys.exit("MCP_BEARER_TOKEN must be at least 32 characters")
-    return Settings(
-        tenant=env["WECLAPP_TENANT"],
-        token=env["WECLAPP_TOKEN"],
-        bearer=env["MCP_BEARER_TOKEN"],
-        write_enabled=env.get("WECLAPP_WRITE") == "1",
-        host=env.get("PUBLIC_HOST", "localhost"),
-    )
+    tenant = env.get("WECLAPP_TENANT", "")
+    if not TENANT.match(tenant):
+        sys.exit("WECLAPP_TENANT must be the weclapp sub-domain (lowercase letters, digits, '-')")
+    return Settings(tenant=tenant, write_enabled=env.get("WECLAPP_WRITE") == "1", host=env.get("PUBLIC_HOST", "localhost"))
 
 
-def build_app(client, bearer: str, host: str, write_enabled: bool = False):
-    mcp = build_server(client, write_enabled=write_enabled, allowed_hosts=[host, "localhost", "127.0.0.1", "testserver"])
+class TokenCheck:
+    """Asks weclapp whether a token is accepted. Valid tokens are cached by hash; attempts are rate limited."""
+
+    def __init__(self, tenant: str, http: httpx.AsyncClient, max_per_minute: int):
+        self._tenant, self._http, self._max = tenant, http, max_per_minute
+        self._valid: dict[str, float] = {}
+        self._attempts: deque[float] = deque()
+
+    async def __call__(self, token: str) -> str:
+        """Returns 'ok', 'invalid', 'limited' or 'down'."""
+        now = time.monotonic()
+        key = hashlib.sha256(token.encode()).hexdigest()
+        if self._valid.get(key, 0) > now:
+            return "ok"
+        while self._attempts and self._attempts[0] < now - 60:
+            self._attempts.popleft()
+        if len(self._attempts) >= self._max:
+            return "limited"
+        self._attempts.append(now)
+        try:
+            await WeclappClient(self._tenant, token, http=self._http, retries=1).request("GET", "/party/count")
+        except WeclappError as exc:
+            if exc.status == 401:
+                return "invalid"
+            if exc.status != 403:  # 403 = valid token that merely lacks rights on this entity
+                return "down"
+        self._valid = {k: t for k, t in self._valid.items() if t > now}
+        self._valid[key] = now + _CACHE_SECONDS
+        return "ok"
+
+
+_REJECT = {
+    "invalid": (401, "unauthorized"),
+    "limited": (429, "too many attempts"),
+    "down": (503, "weclapp not reachable"),
+}
+
+
+def _bearer(headers) -> str | None:
+    value = dict(headers).get(b"authorization", b"").decode("latin-1")
+    if not value.startswith("Bearer "):
+        return None
+    token = value[7:]
+    return token if _TOKEN.match(token) else None
+
+
+def build_app(tenant: str, host: str, write_enabled: bool = False, http: httpx.AsyncClient | None = None,
+              max_validations_per_minute: int = 30):
+    http = http or httpx.AsyncClient(timeout=60)
+    mcp = build_server(UserClient(tenant, http), write_enabled=write_enabled,
+                       allowed_hosts=[host, "localhost", "127.0.0.1", "testserver"])
     inner = mcp.streamable_http_app()
-    expected = f"Bearer {bearer}".encode()
+    check = TokenCheck(tenant, http, max_validations_per_minute)
 
     async def app(scope, receive, send):
         if scope["type"] == "lifespan":
@@ -48,11 +98,18 @@ def build_app(client, bearer: str, host: str, write_enabled: bool = False):
         if path == "/healthz":
             await PlainTextResponse("ok")(scope, receive, send)
         elif path == "/mcp" or path.startswith("/mcp/"):
-            given = dict(scope["headers"]).get(b"authorization", b"")
-            if not hmac.compare_digest(given, expected):
-                await PlainTextResponse("unauthorized", 401, {"WWW-Authenticate": "Bearer"})(scope, receive, send)
+            token = _bearer(scope["headers"])
+            verdict = await check(token) if token else "invalid"
+            if verdict != "ok":
+                status, text = _REJECT[verdict]
+                headers = {"WWW-Authenticate": "Bearer"} if status == 401 else {}
+                await PlainTextResponse(text, status, headers)(scope, receive, send)
                 return
-            await inner(scope, receive, send)
+            reset = current_token.set(token)
+            try:
+                await inner(scope, receive, send)
+            finally:
+                current_token.reset(reset)
         else:
             await PlainTextResponse("not found", 404)(scope, receive, send)
 
@@ -63,8 +120,7 @@ def main() -> None:
     import uvicorn
 
     s = load_settings()
-    client = WeclappClient(s.tenant, s.token)
-    uvicorn.run(build_app(client, s.bearer, s.host, s.write_enabled), host="0.0.0.0", port=8000, lifespan="on",
+    uvicorn.run(build_app(s.tenant, s.host, s.write_enabled), host="0.0.0.0", port=8000, lifespan="on",
                 proxy_headers=True, forwarded_allow_ips="*")
 
 

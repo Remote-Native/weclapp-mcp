@@ -5,3 +5,4 @@ __pycache__/
 .env
 *.env
 scripts/openapi_v2.yaml
+*.egg-info/
