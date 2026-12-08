@@ -6,8 +6,9 @@ Unofficial: not affiliated with or endorsed by weclapp SE.
 - **Read-only by default.** Five tools cover all 147 entities of the API: `weclapp_entities`, `weclapp_fields`, `weclapp_list`, `weclapp_get`, `weclapp_count`.
 - **Optional writes.** `WECLAPP_WRITE=1` adds `weclapp_create` and `weclapp_update`, both with `dry_run=true` as the default. There is no delete tool.
 - **Strict input validation.** Entity names, ids, filters, sort and field lists are checked before they reach the URL. The tenant name is validated against host injection.
+- **Every user brings their own weclapp token.** The client sends it as `Authorization: Bearer <weclapp token>`. The server checks it once against weclapp (cached by hash for 5 minutes, rate limited), uses it for that request only and never stores or logs it. weclapp's own permissions and audit trail apply per user.
 - **Safe errors.** The API token never appears in an error message. Results are size-capped.
-- **Bearer auth** (constant-time compare) on the HTTP endpoint, open `/healthz`, everything else is 404.
+- Open `/healthz`, everything else besides `/mcp` is 404.
 
 ## Run
 
@@ -15,23 +16,20 @@ Unofficial: not affiliated with or endorsed by weclapp SE.
 docker build -t weclapp-mcp .
 docker run --rm -p 8000:8000 \
   -e WECLAPP_TENANT=yourtenant \
-  -e WECLAPP_TOKEN=your-weclapp-api-token \
-  -e MCP_BEARER_TOKEN="$(openssl rand -hex 32)" \
   -e PUBLIC_HOST=mcp.example.com \
   weclapp-mcp
 ```
 
-The MCP endpoint is `http://localhost:8000/mcp` (streamable HTTP, stateless). Use a weclapp user with a restricted role, read-only to start. Put TLS in front of it (for example Traefik or Caddy); do not expose the container directly.
+The MCP endpoint is `http://localhost:8000/mcp` (streamable HTTP, stateless). No secret is configured on the server: each user's weclapp token (My Settings, API Token) is the credential. Give users a weclapp role with only the rights they need. Put TLS in front of it (for example Traefik or Caddy); do not expose the container directly.
 
 | Variable | Meaning |
 |---|---|
 | `WECLAPP_TENANT` | the sub-domain of `https://<tenant>.weclapp.com` |
-| `WECLAPP_TOKEN` | weclapp API token (My Settings, API Token) |
-| `MCP_BEARER_TOKEN` | secret clients send as `Authorization: Bearer ...`, at least 32 characters |
 | `PUBLIC_HOST` | public host name, used for DNS rebinding protection |
 | `WECLAPP_WRITE` | `1` enables create and update, default off |
 
-Claude Code: `claude mcp add --transport http weclapp https://mcp.example.com/mcp --header "Authorization: Bearer <MCP_BEARER_TOKEN>"`
+Claude (custom connector): Sign-in method "API key", Send as "Authorization: Bearer", key = the user's weclapp token.
+Claude Code: `claude mcp add --transport http weclapp https://mcp.example.com/mcp --header "Authorization: Bearer <your weclapp token>"`
 
 ## Development
 
