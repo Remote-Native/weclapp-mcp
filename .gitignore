@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.coverage
+.env
+*.env
+scripts/openapi_v2.yaml
