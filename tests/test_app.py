@@ -162,7 +162,7 @@ def test_settings_need_no_secrets_and_default_read_only(monkeypatch):
 
 
 def test_one_noisy_client_cannot_use_up_the_validation_budget_of_others():
-    app, weclapp = make_app(max_validations_per_minute=3)
+    app, _ = make_app(max_validations_per_minute=3)
     noisy = TestClient(app, base_url="http://localhost", client=("203.0.113.9", 5000))
     other = TestClient(app, base_url="http://localhost", client=("198.51.100.7", 5000))
     with other:  # one lifespan is enough; the noisy client only needs to be rejected
