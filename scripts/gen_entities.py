@@ -2,6 +2,7 @@
 
 Run: python scripts/gen_entities.py scripts/openapi_v2.yaml (download the spec from your own weclapp tenant, it is not part of this repo)
 """
+
 import json
 import sys
 from pathlib import Path

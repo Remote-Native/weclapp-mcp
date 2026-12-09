@@ -1,4 +1,5 @@
 """Input validation. Everything an agent passes ends up in a URL, so be strict."""
+
 import json
 import re
 from functools import lru_cache
@@ -16,9 +17,7 @@ def entities() -> dict:
 
 _ID = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
 _PROP = r"[A-Za-z][A-Za-z0-9_.]*"
-_FILTER_KEY = re.compile(
-    rf"^(?:or[A-Za-z0-9]*-)?{_PROP}-(?:eq|ne|lt|gt|le|ge|null|notnull|like|notlike|ilike|notilike|in|notin)$"
-)
+_FILTER_KEY = re.compile(rf"^(?:or[A-Za-z0-9]*-)?{_PROP}-(?:eq|ne|lt|gt|le|ge|null|notnull|like|notlike|ilike|notilike|in|notin)$")
 _SORT = re.compile(rf"^-?{_PROP}(?:,-?{_PROP})*$")
 _PROPS = re.compile(rf"^{_PROP}(?:,{_PROP})*$")
 

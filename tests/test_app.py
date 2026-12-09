@@ -36,7 +36,9 @@ def make_app(weclapp=None, **kw):
 
 
 INIT = {
-    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
     "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
 }
 H = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
@@ -58,11 +60,17 @@ def test_health_is_open():
     assert weclapp.calls == []
 
 
-@pytest.mark.parametrize("hdr", [
-    {}, {"authorization": "Bearer "}, {"authorization": "Basic tok-aaaaaaaa"},
-    {"authorization": "Bearer short"}, {"authorization": "Bearer tok aaaaaaaa"},
-    {"authorization": "Bearer " + "x" * 300},
-])
+@pytest.mark.parametrize(
+    "hdr",
+    [
+        {},
+        {"authorization": "Bearer "},
+        {"authorization": "Basic tok-aaaaaaaa"},
+        {"authorization": "Bearer short"},
+        {"authorization": "Bearer tok aaaaaaaa"},
+        {"authorization": "Bearer " + "x" * 300},
+    ],
+)
 def test_malformed_credentials_are_rejected_without_calling_weclapp(hdr):
     app, weclapp = make_app()
     r = post(app, {**H, **hdr})
@@ -112,14 +120,13 @@ def test_validation_attempts_are_rate_limited():
 
 def test_each_user_calls_weclapp_with_their_own_token():
     app, weclapp = make_app()
-    call = {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-            "params": {"name": "weclapp_count", "arguments": {"entity": "party"}}}
+    call = {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "weclapp_count", "arguments": {"entity": "party"}}}
     with TestClient(app, base_url="http://localhost") as c:
         for tok in ("tok-aaaaaaaa", "tok-bbbbbbbb", "tok-aaaaaaaa"):
             r = c.post("/mcp", headers=auth(tok), json=call)
             assert r.json()["result"]["isError"] is False
     # one validation call per new token, then one tool call per request, each with the caller's own token
-    assert [t for _, t in weclapp.calls] ==["tok-aaaaaaaa", "tok-aaaaaaaa", "tok-bbbbbbbb", "tok-bbbbbbbb", "tok-aaaaaaaa"]
+    assert [t for _, t in weclapp.calls] == ["tok-aaaaaaaa", "tok-aaaaaaaa", "tok-bbbbbbbb", "tok-bbbbbbbb", "tok-aaaaaaaa"]
 
 
 def test_other_paths_404():
@@ -134,8 +141,11 @@ def test_end_to_end_tools_list_and_bad_entity():
         r = c.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=auth("tok-aaaaaaaa"))
         names = {t["name"] for t in r.json()["result"]["tools"]}
         assert names == {"weclapp_entities", "weclapp_fields", "weclapp_list", "weclapp_get", "weclapp_count"}
-        r = c.post("/mcp", headers=auth("tok-aaaaaaaa"), json={"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                   "params": {"name": "weclapp_list", "arguments": {"entity": "../x"}}})
+        r = c.post(
+            "/mcp",
+            headers=auth("tok-aaaaaaaa"),
+            json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "weclapp_list", "arguments": {"entity": "../x"}}},
+        )
         assert r.json()["result"]["isError"] is True
 
 

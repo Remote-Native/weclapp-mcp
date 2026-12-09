@@ -3,6 +3,7 @@
 The token is checked once against weclapp (cached by hash for a few minutes), kept only for the duration of the
 request and used for all weclapp calls of that request. Nothing is stored or logged.
 """
+
 import hashlib
 import os
 import re
@@ -82,11 +83,11 @@ def _bearer(headers) -> str | None:
     return token if _TOKEN.match(token) else None
 
 
-def build_app(tenant: str, host: str, write_enabled: bool = False, http: httpx.AsyncClient | None = None,
-              max_validations_per_minute: int = 30):
+def build_app(
+    tenant: str, host: str, write_enabled: bool = False, http: httpx.AsyncClient | None = None, max_validations_per_minute: int = 30
+):
     http = http or httpx.AsyncClient(timeout=60)
-    mcp = build_server(UserClient(tenant, http), write_enabled=write_enabled,
-                       allowed_hosts=[host, "localhost", "127.0.0.1", "testserver"])
+    mcp = build_server(UserClient(tenant, http), write_enabled=write_enabled, allowed_hosts=[host, "localhost", "127.0.0.1", "testserver"])
     inner = mcp.streamable_http_app()
     check = TokenCheck(tenant, http, max_validations_per_minute)
 
@@ -120,8 +121,9 @@ def main() -> None:
     import uvicorn
 
     s = load_settings()
-    uvicorn.run(build_app(s.tenant, s.host, s.write_enabled), host="0.0.0.0", port=8000, lifespan="on",
-                proxy_headers=True, forwarded_allow_ips="*")
+    uvicorn.run(
+        build_app(s.tenant, s.host, s.write_enabled), host="0.0.0.0", port=8000, lifespan="on", proxy_headers=True, forwarded_allow_ips="*"
+    )
 
 
 if __name__ == "__main__":

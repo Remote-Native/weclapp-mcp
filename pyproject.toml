@@ -5,6 +5,9 @@ description = "Small MCP server for the weclapp REST API v2 (read-only by defaul
 requires-python = ">=3.11"
 dependencies = ["mcp>=1.30,<2", "httpx>=0.27", "uvicorn>=0.30", "starlette>=0.40"]
 
+[project.optional-dependencies]
+dev = ["pytest", "pytest-asyncio", "pytest-cov", "ruff", "mypy", "pip-audit"]
+
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
@@ -16,3 +19,18 @@ weclapp_mcp = ["entities.json"]
 asyncio_mode = "auto"
 pythonpath = ["src"]
 testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["weclapp_mcp"]
+
+[tool.ruff]
+line-length = 140
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+check_untyped_defs = true

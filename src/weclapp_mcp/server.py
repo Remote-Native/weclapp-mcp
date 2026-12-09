@@ -1,4 +1,5 @@
 """MCP tools. Read-only unless write_enabled; there is deliberately no delete tool."""
+
 import json
 from typing import Any
 
@@ -20,14 +21,12 @@ def _dump(data: Any, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
     return json.dumps(
-        {"truncated": True, "note": "result too large; use filters, properties or a smaller page_size",
-         "preview": text[: max_chars // 2]},
+        {"truncated": True, "note": "result too large; use filters, properties or a smaller page_size", "preview": text[: max_chars // 2]},
         ensure_ascii=False,
     )
 
 
-def build_server(client, write_enabled: bool = False, max_chars: int = 60000,
-                 allowed_hosts: list[str] | None = None) -> FastMCP:
+def build_server(client, write_enabled: bool = False, max_chars: int = 60000, allowed_hosts: list[str] | None = None) -> FastMCP:
     security = None
     if allowed_hosts:
         security = TransportSecuritySettings(
@@ -35,16 +34,12 @@ def build_server(client, write_enabled: bool = False, max_chars: int = 60000,
             allowed_hosts=allowed_hosts,
             allowed_origins=[f"https://{h}" for h in allowed_hosts],
         )
-    mcp = FastMCP("weclapp", instructions=INSTRUCTIONS, stateless_http=True, json_response=True,
-                  transport_security=security)
+    mcp = FastMCP("weclapp", instructions=INSTRUCTIONS, stateless_http=True, json_response=True, transport_security=security)
 
     @mcp.tool()
     async def weclapp_entities() -> str:
         """List the weclapp entities and what each supports (list, get, count, create, update)."""
-        ents = {
-            n: [op for op in ("list", "get", "count", "create", "update") if e[op]]
-            for n, e in v.entities().items()
-        }
+        ents = {n: [op for op in ("list", "get", "count", "create", "update") if e[op]] for n, e in v.entities().items()}
         return _dump({"entities": ents}, max_chars)
 
     @mcp.tool()
@@ -54,8 +49,9 @@ def build_server(client, write_enabled: bool = False, max_chars: int = 60000,
         return _dump({"entity": entity, "fields": v.entities()[entity]["fields"]}, max_chars)
 
     @mcp.tool()
-    async def weclapp_list(entity: str, filters: dict | None = None, sort: str | None = None,
-                           page: int = 1, page_size: int = 25, properties: str | None = None) -> str:
+    async def weclapp_list(
+        entity: str, filters: dict | None = None, sort: str | None = None, page: int = 1, page_size: int = 25, properties: str | None = None
+    ) -> str:
         """Query records. filters: {'<field>-<op>': value}; ops: eq ne lt gt le ge null notnull like
         notlike ilike notilike in notin. sort: '-lastModifiedDate,name'. properties: 'id,company'."""
         v.check_entity(entity, "list")
