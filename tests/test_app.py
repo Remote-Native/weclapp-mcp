@@ -179,3 +179,9 @@ def test_one_noisy_client_cannot_use_up_the_validation_budget_of_others():
         flood = [noisy.post("/mcp", json=INIT, headers=auth(f"tok-bad-{i:04d}")).status_code for i in range(5)]
         assert flood == [401, 401, 401, 429, 429]
         assert other.post("/mcp", json=INIT, headers=auth("tok-aaaaaaaa")).status_code == 200
+
+
+def test_the_server_introduces_itself_as_weclapp_mcp():
+    app, _ = make_app()
+    info = post(app, auth("tok-aaaaaaaa")).json()["result"]["serverInfo"]
+    assert info["name"] == "weclapp MCP"
