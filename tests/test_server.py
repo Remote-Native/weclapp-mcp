@@ -60,8 +60,14 @@ async def test_list_builds_request():
     await call(
         build_server(c, False),
         "weclapp_list",
-        {"entity": "party", "filters": {"customerNumber-notnull": ""}, "sort": "-lastModifiedDate",
-         "page": 2, "page_size": 10, "properties": "id,company"},
+        {
+            "entity": "party",
+            "filters": {"customerNumber-notnull": ""},
+            "sort": "-lastModifiedDate",
+            "page": 2,
+            "page_size": 10,
+            "properties": "id,company",
+        },
     )
     method, path, params, _ = c.calls[0]
     assert (method, path) == ("GET", "/party")

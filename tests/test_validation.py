@@ -55,9 +55,7 @@ def test_filters_accept_documented_forms():
     assert out["customerNumber-notnull"] == ""
 
 
-@pytest.mark.parametrize(
-    "bad", ["name", "name-", "-eq", "name-regex", "na me-eq", "name-eq&x=1", "a/b-eq", "x;y-eq", "1name-eq"]
-)
+@pytest.mark.parametrize("bad", ["name", "name-", "-eq", "name-regex", "na me-eq", "name-eq&x=1", "a/b-eq", "x;y-eq", "1name-eq"])
 def test_filters_reject_bad_keys(bad):
     with pytest.raises(ValidationError):
         check_filters({bad: "v"})
