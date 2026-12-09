@@ -34,7 +34,7 @@ def build_server(client, write_enabled: bool = False, max_chars: int = 60000, al
             allowed_hosts=allowed_hosts,
             allowed_origins=[f"https://{h}" for h in allowed_hosts],
         )
-    mcp = FastMCP("weclapp", instructions=INSTRUCTIONS, stateless_http=True, json_response=True, transport_security=security)
+    mcp = FastMCP("weclapp MCP", instructions=INSTRUCTIONS, stateless_http=True, json_response=True, transport_security=security)
 
     @mcp.tool()
     async def weclapp_entities() -> str:
