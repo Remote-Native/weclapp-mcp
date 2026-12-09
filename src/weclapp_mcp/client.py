@@ -1,4 +1,5 @@
 """Thin async client for the weclapp REST API v2."""
+
 import asyncio
 import re
 from contextvars import ContextVar
@@ -21,8 +22,7 @@ class WeclappError(Exception):
 
 
 class WeclappClient:
-    def __init__(self, tenant: str, token: str, http: httpx.AsyncClient | None = None,
-                 retries: int = 3, backoff: float = 1.0):
+    def __init__(self, tenant: str, token: str, http: httpx.AsyncClient | None = None, retries: int = 3, backoff: float = 1.0):
         if not TENANT.match(tenant or ""):
             raise ValueError("tenant must be the weclapp sub-domain (lowercase letters, digits, '-')")
         self._base = f"https://{tenant}.weclapp.com/webapp/api/v2"
