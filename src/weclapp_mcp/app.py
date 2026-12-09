@@ -43,19 +43,21 @@ class TokenCheck:
     def __init__(self, tenant: str, http: httpx.AsyncClient, max_per_minute: int):
         self._tenant, self._http, self._max = tenant, http, max_per_minute
         self._valid: dict[str, float] = {}
-        self._attempts: deque[float] = deque()
+        self._attempts: dict[str, deque[float]] = {}
 
-    async def __call__(self, token: str) -> str:
+    async def __call__(self, token: str, client: str = "?") -> str:
         """Returns 'ok', 'invalid', 'limited' or 'down'."""
         now = time.monotonic()
         key = hashlib.sha256(token.encode()).hexdigest()
         if self._valid.get(key, 0) > now:
             return "ok"
-        while self._attempts and self._attempts[0] < now - 60:
-            self._attempts.popleft()
-        if len(self._attempts) >= self._max:
+        attempts = self._attempts.setdefault(client, deque())
+        while attempts and attempts[0] < now - 60:
+            attempts.popleft()
+        self._attempts = {k: q for k, q in self._attempts.items() if q or k == client}  # forget quiet addresses
+        if len(attempts) >= self._max:
             return "limited"
-        self._attempts.append(now)
+        attempts.append(now)
         try:
             await WeclappClient(self._tenant, token, http=self._http, retries=1).request("GET", "/party/count")
         except WeclappError as exc:
@@ -100,7 +102,7 @@ def build_app(
             await PlainTextResponse("ok")(scope, receive, send)
         elif path == "/mcp" or path.startswith("/mcp/"):
             token = _bearer(scope["headers"])
-            verdict = await check(token) if token else "invalid"
+            verdict = await check(token, (scope.get("client") or ("?",))[0]) if token else "invalid"
             if verdict != "ok":
                 status, text = _REJECT[verdict]
                 headers = {"WWW-Authenticate": "Bearer"} if status == 401 else {}

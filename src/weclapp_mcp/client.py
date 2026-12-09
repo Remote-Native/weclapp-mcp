@@ -10,6 +10,11 @@ TENANT = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _RETRY = {429, 502, 503, 504}
 
 
+def _safe_to_retry(method: str, status: int) -> bool:
+    """A 429 means nothing was executed. After a gateway error a write may already have happened, so only reads retry."""
+    return status == 429 or method.upper() == "GET"
+
+
 class WeclappError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(f"weclapp error {status}: {message}")
@@ -38,7 +43,7 @@ class WeclappClient:
                 resp = await self._http.request(method, url, params=params, json=json, headers=headers)
             except httpx.HTTPError as exc:
                 raise WeclappError(0, self._scrub(f"request failed: {type(exc).__name__}")) from None
-            if resp.status_code not in _RETRY or attempt == self._retries - 1:
+            if resp.status_code not in _RETRY or attempt == self._retries - 1 or not _safe_to_retry(method, resp.status_code):
                 break
             await asyncio.sleep(self._backoff * 2**attempt)
         assert resp is not None

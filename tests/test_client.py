@@ -92,3 +92,37 @@ async def test_post_sends_json_body():
 
 async def test_aclose():
     await make(lambda r: httpx.Response(200, json={})).aclose()
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+async def test_a_write_is_not_retried_after_a_gateway_error(status):
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        return httpx.Response(status)
+
+    with pytest.raises(WeclappError):
+        await make(handler).request("POST", "/salesInvoice", json={"a": 1})
+    assert calls["n"] == 1  # weclapp may already have created the record
+
+
+async def test_a_write_is_still_retried_on_429_because_nothing_was_executed():
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        return httpx.Response(429) if calls["n"] < 3 else httpx.Response(200, json={"id": "1"})
+
+    assert await make(handler).request("POST", "/party", json={}) == {"id": "1"}
+    assert calls["n"] == 3
+
+
+async def test_a_read_is_retried_after_a_gateway_error():
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        return httpx.Response(503) if calls["n"] < 2 else httpx.Response(200, json={"ok": 1})
+
+    assert await make(handler).request("GET", "/party") == {"ok": 1}
