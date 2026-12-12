@@ -86,3 +86,66 @@ def test_page_size(n, ok):
     else:
         with pytest.raises(ValidationError):
             check_page_size(n)
+
+
+def test_action_lookup_id_and_collection_scope():
+    from weclapp_mcp.validation import check_action
+
+    assert check_action("salesOrder", "createSalesInvoice")["scope"] == "id"
+    assert check_action("user", "currentUser")["scope"] == "collection"
+    assert check_action("meta", "resources")["method"] == "GET"
+
+
+@pytest.mark.parametrize(
+    "entity,action",
+    [
+        ("salesOrder", "nope"),
+        ("nope", "createSalesInvoice"),
+        ("salesOrder", "../party"),
+        ("salesOrder", "createSalesInvoice/x"),
+        ("party", "downloadImage"),
+        ("document", "download"),
+    ],
+)
+def test_action_rejects_unknown_unsafe_or_binary(entity, action):
+    from weclapp_mcp.validation import check_action
+
+    with pytest.raises(ValidationError):
+        check_action(entity, action)
+
+
+@pytest.mark.parametrize(
+    "entity,action",
+    [
+        ("user", "softDelete"),
+        ("user", "deleteMfaDevice"),
+        ("calendar", "deleteCalendarAndMoveEvents"),
+        ("purchaseRequisition", "deleteAllRequisitions"),
+        ("archivedEmail", "removeReference"),
+        ("system", "createDemoTestSystem"),
+        ("tax", "resetSystemTaxes"),
+        ("job", "abort"),
+    ],
+)
+def test_destructive_actions_are_blocked(entity, action):
+    from weclapp_mcp.validation import check_action
+
+    with pytest.raises(ValidationError, match="not available"):
+        check_action(entity, action)
+
+
+def test_action_query_only_documented_names():
+    from weclapp_mcp.validation import check_action_query
+
+    spec = check_action_query("tax", "findSalesTax", {"dispatchCountryCode": "DE", "validVatId": True})
+    assert spec == {"dispatchCountryCode": "DE", "validVatId": "true"}
+    with pytest.raises(ValidationError):
+        check_action_query("tax", "findSalesTax", {"evil": "1"})
+    with pytest.raises(ValidationError):
+        check_action_query("tax", "findSalesTax", {"dispatchCountryCode": {"a": 1}})
+
+
+def test_unknown_entity_hint_points_to_party_for_lead_and_contact():
+    for name in ("lead", "contact", "customer", "supplier"):
+        with pytest.raises(ValidationError, match="party"):
+            check_entity(name, "create")

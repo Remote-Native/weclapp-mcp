@@ -140,7 +140,7 @@ def test_end_to_end_tools_list_and_bad_entity():
     with TestClient(app, base_url="http://localhost") as c:
         r = c.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=auth("tok-aaaaaaaa"))
         names = {t["name"] for t in r.json()["result"]["tools"]}
-        assert names == {"weclapp_entities", "weclapp_fields", "weclapp_list", "weclapp_get", "weclapp_count"}
+        assert names == {"weclapp_entities", "weclapp_fields", "weclapp_list", "weclapp_get", "weclapp_count", "weclapp_action"}
         r = c.post(
             "/mcp",
             headers=auth("tok-aaaaaaaa"),
