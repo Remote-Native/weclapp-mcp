@@ -3,8 +3,8 @@
 A small [MCP](https://modelcontextprotocol.io) server for the [weclapp](https://www.weclapp.com) REST API v2.
 Unofficial: not affiliated with or endorsed by weclapp SE.
 
-- **Read-only by default.** Five tools cover all 147 entities of the API: `weclapp_entities`, `weclapp_fields`, `weclapp_list`, `weclapp_get`, `weclapp_count`.
-- **Optional writes.** `WECLAPP_WRITE=1` adds `weclapp_create` and `weclapp_update`, both with `dry_run=true` as the default. There is no delete tool.
+- **Read-only by default.** Six tools cover all 147 entities and 176 workflow actions of the API: `weclapp_entities`, `weclapp_fields`, `weclapp_list`, `weclapp_get`, `weclapp_count`, `weclapp_action`. Leads, customers, suppliers and contact persons are all entity `party` (weclapp has no `lead` or `contact` resource).
+- **Optional writes.** `WECLAPP_WRITE=1` adds `weclapp_create` and `weclapp_update`, both with `dry_run=true` as the default. `weclapp_action` runs workflow steps such as `salesOrder/createSalesInvoice`; read-only ones (GET) work without write mode, the others need `WECLAPP_WRITE=1` and preview first (`dry_run=true`, nothing is sent). There is no delete tool and delete-like actions are refused. Endpoints that return or take PDFs, images or files are not supported.
 - **Strict input validation.** Entity names, ids, filters, sort and field lists are checked before they reach the URL. The tenant name is validated against host injection.
 - **Every user brings their own weclapp token.** The client sends it as `Authorization: Bearer <weclapp token>`. The server checks it once against weclapp (cached by hash for 5 minutes, rate limited), uses it for that request only and never stores or logs it. weclapp's own permissions and audit trail apply per user.
 - **Safe errors.** The API token never appears in an error message. Results are size-capped.

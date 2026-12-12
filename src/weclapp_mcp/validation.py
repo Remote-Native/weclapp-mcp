@@ -22,9 +22,22 @@ _SORT = re.compile(rf"^-?{_PROP}(?:,-?{_PROP})*$")
 _PROPS = re.compile(rf"^{_PROP}(?:,{_PROP})*$")
 
 
+# weclapp has no separate lead, customer, supplier or contact resources: they are all 'party'.
+_PARTY_ALIASES = {"lead", "customer", "supplier", "contact", "person", "organization", "company"}
+
+# Actions that delete, remove, abort or reconfigure the whole system. This server never offers those.
+_BLOCKED_ACTIONS = {"createDemoTestSystem", "resetSystemTaxes", "abort", "enableUserRolesDuringTrial", "disableUserRolesDuringTrial"}
+_ACTION = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
+
+
 def check_entity(name: str, operation: str) -> str:
     ent = entities().get(name) if isinstance(name, str) else None
     if ent is None:
+        if isinstance(name, str) and name.lower() in _PARTY_ALIASES:
+            raise ValidationError(
+                f"unknown entity {name!r}: weclapp has no such resource. Leads, customers, suppliers and contacts are all entity 'party' "
+                "(lead = customer false, contact person = partyType PERSON with parentPartyId; see weclapp_fields party)"
+            )
         raise ValidationError(f"unknown entity {name!r}; call weclapp_entities for the list")
     if not ent.get(operation):
         raise ValidationError(f"entity {name!r} does not support {operation}")
@@ -74,3 +87,27 @@ def check_page_size(n: int) -> int:
     if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= 1000:
         raise ValidationError("page_size must be between 1 and 1000")
     return n
+
+
+def check_action(entity: str, action: str) -> dict:
+    """Look up an action such as salesOrder/createSalesInvoice in the catalogue. Delete-like actions are refused."""
+    ent = entities().get(entity) if isinstance(entity, str) else None
+    if ent is None:
+        raise ValidationError(f"unknown entity {entity!r}; call weclapp_entities for the list")
+    if not isinstance(action, str) or not _ACTION.match(action) or action not in ent.get("actions", {}):
+        raise ValidationError(f"unknown action {action!r} for {entity!r}; weclapp_entities lists the available actions")
+    if action in _BLOCKED_ACTIONS or "delete" in action.lower() or action.startswith("remove"):
+        raise ValidationError(f"action {action!r} is not available through this server (it deletes or reconfigures data)")
+    return ent["actions"][action]
+
+
+def check_action_query(entity: str, action: str, params: dict | None) -> dict[str, str]:
+    allowed = set(check_action(entity, action)["query"])
+    out: dict[str, str] = {}
+    for key, value in (params or {}).items():
+        if key not in allowed:
+            raise ValidationError(f"unknown parameter {key!r}; this action takes: {', '.join(sorted(allowed)) or 'no parameters'}")
+        if isinstance(value, (list, dict)):
+            raise ValidationError(f"parameter {key!r} must be a single value")
+        out[key] = str(value).lower() if isinstance(value, bool) else str(value)
+    return out
