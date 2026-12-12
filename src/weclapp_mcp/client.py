@@ -4,6 +4,7 @@ import asyncio
 import re
 from contextvars import ContextVar
 from dataclasses import dataclass
+from urllib.parse import unquote
 
 import httpx
 
@@ -25,10 +26,14 @@ class RawResponse:
     filename: str | None
 
 
-_FILENAME = re.compile(r"""filename\*?=(?:UTF-8'')?"?([^";]+)"?""", re.IGNORECASE)
+_FILENAME_EXT = re.compile(r"filename\*\s*=\s*([\w-]+)'[^']*'([^;]+)", re.IGNORECASE)  # RFC 5987: charset'lang'percent-encoded
+_FILENAME = re.compile(r"""filename\s*=\s*"?([^";]+)"?""", re.IGNORECASE)
 
 
 def _filename(disposition: str) -> str | None:
+    """filename* wins over filename when both are given (RFC 6266)."""
+    if ext := _FILENAME_EXT.search(disposition or ""):
+        return unquote(ext.group(2).strip(), encoding=ext.group(1), errors="replace") or None
     match = _FILENAME.search(disposition or "")
     return match.group(1).strip() if match else None
 

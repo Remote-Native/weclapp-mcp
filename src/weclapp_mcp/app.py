@@ -49,15 +49,15 @@ def load_settings() -> Settings:
 class TokenCheck:
     """Asks weclapp whether a token is accepted. Valid tokens are cached by hash; attempts are rate limited."""
 
-    def __init__(self, tenant: str, http: httpx.AsyncClient, max_per_minute: int):
-        self._tenant, self._http, self._max = tenant, http, max_per_minute
+    def __init__(self, tenant: str, http: httpx.AsyncClient, max_per_minute: int, clock=time.monotonic):
+        self._tenant, self._http, self._max, self._clock = tenant, http, max_per_minute, clock
         self._valid: dict[str, float] = {}
         self._label: dict[str, str] = {}
         self._attempts: dict[str, deque[float]] = {}
 
     async def __call__(self, token: str, client: str = "?") -> str:
         """Returns 'ok', 'invalid', 'limited' or 'down'."""
-        now = time.monotonic()
+        now = self._clock()
         key = hashlib.sha256(token.encode()).hexdigest()
         if self._valid.get(key, 0) > now:
             return "ok"
@@ -76,6 +76,7 @@ class TokenCheck:
             if exc.status != 403:  # 403 = valid token that merely lacks rights on this entity
                 return "down"
         self._valid = {k: t for k, t in self._valid.items() if t > now}
+        self._label = {k: name for k, name in self._label.items() if k in self._valid}  # names leave with their tokens
         self._valid[key] = now + _CACHE_SECONDS
         self._label[key] = await self._who(token)
         return "ok"

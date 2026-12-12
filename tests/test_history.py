@@ -150,3 +150,18 @@ async def test_the_history_tool_lists_the_log_and_is_not_logged_itself(served):
     assert len(hist.query(include_reads=True, include_dry_runs=True)) == 1
     capped = await call(mcp, "weclapp_history", {"limit": 100000})
     assert capped["events"]
+
+
+class BrokenHistory(History):
+    def record(self, **kw):
+        raise RuntimeError("disk full")
+
+
+async def test_a_failing_history_never_turns_a_done_write_into_an_error_nor_hides_the_real_error():
+    client = FakeClient()
+    mcp = build_server(client, write_enabled=True, history=BrokenHistory(":memory:"))
+    out = await call(mcp, "weclapp_create", {"entity": "party", "body": {"lastName": "X"}, "dry_run": False})
+    assert out == {"id": "55"}
+    client.fail = WeclappError(400, "lastName is required")
+    with pytest.raises(Exception, match="lastName is required"):
+        await mcp.call_tool("weclapp_create", {"entity": "party", "body": {}, "dry_run": False})

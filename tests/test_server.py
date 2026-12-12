@@ -381,3 +381,28 @@ async def test_deletes_and_file_calls_are_in_the_history():
     await mcp.call_tool("weclapp_delete", {"entity": "party", "id": "7", "dry_run": False})
     rows = h.query(include_reads=True)
     assert [(r["tool"], r["kind"], r["record_id"]) for r in rows] == [("weclapp_delete", "write", "7"), ("weclapp_file", "read", "5")]
+
+
+@pytest.mark.parametrize(
+    "ctype,kind", [("image/png", "image"), ("image/webp", "image"), ("image/tiff", "resource"), ("image/bmp", "resource")]
+)
+async def test_only_images_clients_can_show_come_back_as_images(ctype, kind):
+    c = FakeClient()
+    c.response = RawResponse(b"IMG", ctype, "bild")
+    blocks = blocks_of(await srv(c, write=False).call_tool("weclapp_file", {"entity": "party", "action": "downloadImage", "id": "1"}))
+    assert blocks[1].type == kind
+
+
+async def test_line_wrapped_base64_is_accepted():
+    c = FakeClient()
+    wrapped = "\n".join(base64.b64encode(b"hello world, this is a file").decode()[i : i + 8] for i in range(0, 36, 8))
+    args = {
+        "entity": "article",
+        "action": "uploadArticleImage",
+        "id": "9",
+        "params": {"name": "n"},
+        "file_base64": wrapped,
+        "dry_run": False,
+    }
+    await call(srv(c), "weclapp_file", {**args, "filename": "a.png"})
+    assert c.extra["content"] == b"hello world, this is a file"

@@ -5,6 +5,7 @@ import contextlib
 import functools
 import hashlib
 import json
+import logging
 import mimetypes
 from typing import Any
 from urllib.parse import quote
@@ -51,6 +52,7 @@ def _action_allowed(entity: str, action: str, allow_delete: bool) -> bool:
 
 
 _PREVIEW_FIELDS = 15
+_SHOWABLE_IMAGES = {"image/png", "image/jpeg", "image/gif", "image/webp"}  # what Claude displays; others go as a file
 
 
 def _preview(record: Any) -> dict:
@@ -68,7 +70,7 @@ def _file_blocks(raw: RawResponse, uri: str, max_bytes: int) -> list[ContentBloc
         return [TextContent(type="text", text=json.dumps(meta, ensure_ascii=False))]
     blocks: list[ContentBlock] = [TextContent(type="text", text=json.dumps(meta, ensure_ascii=False))]
     data = base64.b64encode(raw.content).decode()
-    if raw.content_type.startswith("image/"):
+    if raw.content_type in _SHOWABLE_IMAGES:
         blocks.append(ImageContent(type="image", data=data, mimeType=raw.content_type))
     elif raw.content_type.startswith("text/") or raw.content_type == "application/json":
         text = raw.content.decode("utf-8", errors="replace")
@@ -85,6 +87,7 @@ def _file_blocks(raw: RawResponse, uri: str, max_bytes: int) -> list[ContentBloc
 def _decode_upload(file_base64: str | None, max_bytes: int) -> bytes:
     if not file_base64:
         raise v.ValidationError("this action uploads a file: pass its content as file_base64 (and its name as filename)")
+    file_base64 = "".join(file_base64.split())  # line-wrapped base64 (MIME style) is fine
     if len(file_base64) > max_bytes * 4 // 3 + 4:
         raise v.ValidationError(f"the file is larger than {max_bytes} bytes")
     try:
@@ -123,6 +126,14 @@ def _detail(kw: dict, status: int | None = None) -> dict | None:
     return detail or None
 
 
+def _safe_record(history: History, **row) -> None:
+    """The history is a record of what happened, never a reason for a call to fail or to report a different error."""
+    try:
+        history.record(**row)
+    except Exception:  # noqa: BLE001 - any storage failure (disk full, locked, read-only) is only logged
+        logging.getLogger(__name__).exception("could not write the history entry")
+
+
 def _tracker(history: History | None):
     """Decorator for the data tools: writes the call, its outcome and its error to the history, then returns the result as is."""
     if history is None:
@@ -146,12 +157,12 @@ def _tracker(history: History | None):
                 result = await fn(**kw)
             except Exception as exc:
                 status = exc.status if isinstance(exc, WeclappError) else None
-                history.record(**fields, status="error", error=str(exc), detail=_detail(kw, status))
+                _safe_record(history, **fields, status="error", error=str(exc), detail=_detail(kw, status))
                 raise
             if tool == "weclapp_create" and not fields["dry_run"]:
                 with contextlib.suppress(ValueError, AttributeError):  # a truncated result simply has no id to read
                     fields["record_id"] = str(json.loads(result).get("id") or "") or None
-            history.record(**fields, detail=_detail(kw))
+            _safe_record(history, **fields, detail=_detail(kw))
             return result
 
         return wrapper

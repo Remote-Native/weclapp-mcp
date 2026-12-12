@@ -177,3 +177,19 @@ async def test_an_empty_delete_response_is_not_an_error_and_a_failed_delete_is_n
     with pytest.raises(WeclappError):
         await make(gateway).request("DELETE", "/party/id/1")
     assert calls["n"] == 1
+
+
+@pytest.mark.parametrize(
+    "disposition,name",
+    [
+        ("attachment; filename*=UTF-8''Angebot%20M%C3%BCller.pdf", "Angebot Müller.pdf"),
+        ("attachment; filename=\"a.pdf\"; filename*=UTF-8''b%20c.pdf", "b c.pdf"),
+        ('inline; filename="Angebot 7.pdf"', "Angebot 7.pdf"),
+        ("inline", None),
+    ],
+)
+async def test_file_names_from_content_disposition(disposition, name):
+    from weclapp_mcp.client import RawResponse
+
+    handler = lambda req: httpx.Response(200, content=b"x", headers={"content-type": "application/pdf", "content-disposition": disposition})  # noqa: E731
+    assert await make(handler).request("GET", "/x", raw=True) == RawResponse(b"x", "application/pdf", name)

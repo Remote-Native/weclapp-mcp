@@ -246,3 +246,14 @@ def test_delete_mode_comes_from_the_environment_and_adds_the_delete_tool(monkeyp
 
     assert "weclapp_delete" in names(write_enabled=True, delete_enabled=True)
     assert "weclapp_delete" not in names(write_enabled=True)
+
+
+async def test_user_names_are_forgotten_with_the_token_cache():
+    from weclapp_mcp.app import TokenCheck
+
+    clock = [0.0]
+    check = TokenCheck("acme", httpx.AsyncClient(transport=httpx.MockTransport(Weclapp())), 30, clock=lambda: clock[0])
+    assert await check("tok-aaaaaaaa") == "ok"
+    clock[0] += 10_000
+    assert await check("tok-bbbbbbbb") == "ok"
+    assert len(check._label) == 1
