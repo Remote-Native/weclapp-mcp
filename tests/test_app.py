@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 from starlette.testclient import TestClient
@@ -107,7 +109,7 @@ def test_validated_token_is_cached():
     with TestClient(app, base_url="http://localhost") as c:
         for i in range(3):
             c.post("/mcp", json={**INIT, "id": i}, headers=auth("tok-aaaaaaaa"))
-    assert len([x for x in weclapp.calls if x[1] == "tok-aaaaaaaa"]) == 1
+    assert len([x for x in weclapp.calls if x[1] == "tok-aaaaaaaa"]) == 2  # the check and the user lookup, once for three requests
 
 
 def test_validation_attempts_are_rate_limited():
@@ -125,8 +127,8 @@ def test_each_user_calls_weclapp_with_their_own_token():
         for tok in ("tok-aaaaaaaa", "tok-bbbbbbbb", "tok-aaaaaaaa"):
             r = c.post("/mcp", headers=auth(tok), json=call)
             assert r.json()["result"]["isError"] is False
-    # one validation call per new token, then one tool call per request, each with the caller's own token
-    assert [t for _, t in weclapp.calls] == ["tok-aaaaaaaa", "tok-aaaaaaaa", "tok-bbbbbbbb", "tok-bbbbbbbb", "tok-aaaaaaaa"]
+    # per new token a check and a user lookup, then one tool call per request, each with the caller's own token
+    assert [t for _, t in weclapp.calls] == ["tok-aaaaaaaa"] * 3 + ["tok-bbbbbbbb"] * 3 + ["tok-aaaaaaaa"]
 
 
 def test_other_paths_404():
@@ -140,7 +142,15 @@ def test_end_to_end_tools_list_and_bad_entity():
     with TestClient(app, base_url="http://localhost") as c:
         r = c.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=auth("tok-aaaaaaaa"))
         names = {t["name"] for t in r.json()["result"]["tools"]}
-        assert names == {"weclapp_entities", "weclapp_fields", "weclapp_list", "weclapp_get", "weclapp_count", "weclapp_action"}
+        assert names == {
+            "weclapp_entities",
+            "weclapp_fields",
+            "weclapp_list",
+            "weclapp_get",
+            "weclapp_count",
+            "weclapp_action",
+            "weclapp_history",
+        }
         r = c.post(
             "/mcp",
             headers=auth("tok-aaaaaaaa"),
@@ -185,3 +195,36 @@ def test_the_server_introduces_itself_as_weclapp_mcp():
     app, _ = make_app()
     info = post(app, auth("tok-aaaaaaaa")).json()["result"]["serverInfo"]
     assert info["name"] == "weclapp MCP"
+
+
+def test_the_history_names_the_weclapp_user_behind_each_token():
+    def weclapp(request: httpx.Request) -> httpx.Response:
+        token = request.headers.get("AuthenticationToken")
+        if token not in VALID:
+            return httpx.Response(401, json={"detail": "invalid"})
+        if request.url.path.endswith("/user/currentUser"):
+            return httpx.Response(200, json={"id": "1", "username": "anna@micfil.com" if token == "tok-aaaaaaaa" else "ben@micfil.com"})
+        return httpx.Response(200, json={"result": 3})
+
+    app = build_app(
+        "acme", host="micfil.remote-native.com", write_enabled=True, http=httpx.AsyncClient(transport=httpx.MockTransport(weclapp))
+    )
+    upd = {"entity": "party", "id": "7", "body": {"company": "Neu"}, "dry_run": False}
+    with TestClient(app, base_url="http://localhost") as c:
+
+        def tool(token, name, args):
+            body = {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": name, "arguments": args}}
+            return json.loads(c.post("/mcp", headers=auth(token), json=body).json()["result"]["content"][0]["text"])
+
+        tool("tok-aaaaaaaa", "weclapp_update", upd)
+        tool("tok-bbbbbbbb", "weclapp_update", {**upd, "id": "8"})
+        events = tool("tok-bbbbbbbb", "weclapp_history", {})["events"]
+    assert [(e["user"], e["record_id"]) for e in events] == [("ben@micfil.com", "8"), ("anna@micfil.com", "7")]
+    assert "tok-" not in json.dumps(events) and "Neu" not in json.dumps(events)
+
+
+def test_history_database_comes_from_the_environment(monkeypatch):
+    monkeypatch.setenv("WECLAPP_TENANT", "acme")
+    assert load_settings().history_db == ":memory:"
+    monkeypatch.setenv("WECLAPP_HISTORY_DB", "/data/history.db")
+    assert load_settings().history_db == "/data/history.db"
