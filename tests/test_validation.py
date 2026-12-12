@@ -23,8 +23,8 @@ def test_entity_rejects_unknown_or_unsafe(bad):
 
 
 def test_entity_rejects_unsupported_operation():
-    with pytest.raises(ValidationError):
-        check_entity("party", "delete")
+    with pytest.raises(ValidationError, match="does not support delete"):
+        check_entity("accountingTransaction", "delete")
 
 
 @pytest.mark.parametrize("ok", ["1", "4711", "abc-123_X"])
@@ -103,11 +103,10 @@ def test_action_lookup_id_and_collection_scope():
         ("nope", "createSalesInvoice"),
         ("salesOrder", "../party"),
         ("salesOrder", "createSalesInvoice/x"),
-        ("party", "downloadImage"),
-        ("document", "download"),
+        ("party", "uploadNothing"),
     ],
 )
-def test_action_rejects_unknown_unsafe_or_binary(entity, action):
+def test_action_rejects_unknown_or_unsafe(entity, action):
     from weclapp_mcp.validation import check_action
 
     with pytest.raises(ValidationError):
@@ -117,17 +116,12 @@ def test_action_rejects_unknown_unsafe_or_binary(entity, action):
 @pytest.mark.parametrize(
     "entity,action",
     [
-        ("user", "softDelete"),
-        ("user", "deleteMfaDevice"),
-        ("calendar", "deleteCalendarAndMoveEvents"),
-        ("purchaseRequisition", "deleteAllRequisitions"),
-        ("archivedEmail", "removeReference"),
         ("system", "createDemoTestSystem"),
         ("tax", "resetSystemTaxes"),
         ("job", "abort"),
     ],
 )
-def test_destructive_actions_are_blocked(entity, action):
+def test_system_actions_are_blocked(entity, action):
     from weclapp_mcp.validation import check_action
 
     with pytest.raises(ValidationError, match="not available"):
@@ -149,3 +143,38 @@ def test_unknown_entity_hint_points_to_party_for_lead_and_contact():
     for name in ("lead", "contact", "customer", "supplier"):
         with pytest.raises(ValidationError, match="party"):
             check_entity(name, "create")
+
+
+def test_delete_is_an_entity_operation_and_deleting_actions_need_the_delete_switch():
+    from weclapp_mcp.validation import check_action
+
+    assert check_entity("party", "delete") == "party"
+    deleting = [
+        ("user", "softDelete"),
+        ("user", "deleteMfaDevice"),
+        ("calendar", "deleteCalendarAndMoveEvents"),
+        ("purchaseRequisition", "deleteAllRequisitions"),
+        ("archivedEmail", "removeReference"),
+        ("performanceRecord", "removeSignature"),
+    ]
+    for ent, act in deleting:
+        with pytest.raises(ValidationError, match="switched off"):
+            check_action(ent, act)
+        assert check_action(ent, act, allow_delete=True)["method"] == "POST"
+
+
+def test_system_actions_stay_blocked_even_in_delete_mode():
+    from weclapp_mcp.validation import check_action
+
+    for ent, act in (("system", "createDemoTestSystem"), ("tax", "resetSystemTaxes"), ("job", "abort")):
+        with pytest.raises(ValidationError, match="not available"):
+            check_action(ent, act, allow_delete=True)
+
+
+def test_file_actions_are_in_the_catalogue_with_their_kind():
+    from weclapp_mcp.validation import check_action
+
+    assert check_action("quotation", "downloadLatestQuotationPdf")["file"] == "out"
+    assert check_action("article", "uploadArticleImage")["file"] == "in"
+    assert check_action("purchaseInvoice", "startInvoiceDocumentProcessing/multipartUpload")["file"] == "multipart"
+    assert check_action("document", "collection/upload")["name"] == "upload"

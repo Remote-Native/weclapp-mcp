@@ -25,15 +25,21 @@ def collect_props(schemas: dict, node: dict, seen: frozenset = frozenset()) -> d
     return props
 
 
-def json_only(op: dict) -> bool:
-    """True when the operation takes and returns JSON only (PDF, image and multipart endpoints are not supported)."""
-    req = ((op.get("requestBody") or {}).get("content") or {}).keys()
+def file_kind(op: dict) -> str | None:
+    """How an operation moves files: 'in' (raw body upload), 'multipart', 'out' (file response), or None for plain JSON."""
+    req = set(((op.get("requestBody") or {}).get("content") or {}).keys())
     res = {k for r in op.get("responses", {}).values() if isinstance(r, dict) for k in (r.get("content") or {})}
-    return set(req) <= {"application/json"} and res <= {"application/json"}
+    if "multipart/form-data" in req:
+        return "multipart"
+    if req - {"application/json"}:
+        return "in"
+    if res - {"application/json"}:
+        return "out"
+    return None
 
 
 def collect_actions(spec: dict) -> dict:
-    """Actions are the endpoints beyond list/get/count/create/update, e.g. /salesOrder/id/{id}/createSalesInvoice."""
+    """Actions are the endpoints beyond list/get/count/create/update/delete, e.g. /salesOrder/id/{id}/createSalesInvoice."""
     params = spec["components"].get("parameters", {})
     out: dict = {}
     for path, ops in spec["paths"].items():
@@ -42,25 +48,31 @@ def collect_actions(spec: dict) -> dict:
             continue
         if len(parts) == 4 and parts[1] == "id" and parts[2] == "{id}":
             entity, action, scope = parts[0], parts[3], "id"
-        elif len(parts) == 2:
-            entity, action, scope = parts[0], parts[1], "collection"
+        elif len(parts) in (2, 3) and parts[1] != "id":
+            entity, action, scope = parts[0], "/".join(parts[1:]), "collection"
         else:
             continue
         for method in ("get", "post"):
             op = ops.get(method)
-            if not op or not json_only(op):
+            if not op:
                 continue
             query = []
             for p in op.get("parameters", []):
                 p = params[p["$ref"].rsplit("/", 1)[-1]] if "$ref" in p else p
                 if p.get("in") == "query":
                     query.append(p["name"])
-            out.setdefault(entity, {})[action] = {
-                "method": method.upper(),
-                "scope": scope,
-                "body": "requestBody" in op,
-                "query": sorted(query),
-            }
+            spec_out = {"method": method.upper(), "scope": scope, "body": "requestBody" in op, "query": sorted(query)}
+            if kind := file_kind(op):
+                spec_out["file"] = kind
+            key = action
+            if scope == "collection" and action in out.get(entity, {}):  # same name with and without an id, e.g. document upload
+                key = f"collection/{action}"
+            elif scope == "id" and out.get(entity, {}).get(action, {}).get("scope") == "collection":
+                out[entity][f"collection/{action}"] = out[entity].pop(action)
+                out[entity][f"collection/{action}"]["name"] = action
+            if key != action:
+                spec_out["name"] = action
+            out.setdefault(entity, {})[key] = spec_out
     return out
 
 
@@ -89,13 +101,14 @@ def main(spec_path: str) -> None:
             "create": "post" in methods,
             "get": "get" in by_id,
             "update": "put" in by_id,
+            "delete": "delete" in by_id,
             "count": has_count,
             "fields": props,
         }
     for entity, actions in collect_actions(spec).items():
-        out.setdefault(entity, {"list": False, "create": False, "get": False, "update": False, "count": False, "fields": {}})["actions"] = (
-            actions
-        )
+        out.setdefault(
+            entity, {"list": False, "create": False, "get": False, "update": False, "delete": False, "count": False, "fields": {}}
+        )["actions"] = actions
     dest = Path(__file__).parent.parent / "src" / "weclapp_mcp" / "entities.json"
     dest.write_text(json.dumps(out, separators=(",", ":"), sort_keys=True))
     fields = sum(len(e["fields"]) for e in out.values())

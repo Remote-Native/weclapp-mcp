@@ -25,9 +25,15 @@ _PROPS = re.compile(rf"^{_PROP}(?:,{_PROP})*$")
 # weclapp has no separate lead, customer, supplier or contact resources: they are all 'party'.
 _PARTY_ALIASES = {"lead", "customer", "supplier", "contact", "person", "organization", "company"}
 
-# Actions that delete, remove, abort or reconfigure the whole system. This server never offers those.
+# Actions that abort jobs or reconfigure the whole system. This server never offers those, not even in delete mode.
 _BLOCKED_ACTIONS = {"createDemoTestSystem", "resetSystemTaxes", "abort", "enableUserRolesDuringTrial", "disableUserRolesDuringTrial"}
-_ACTION = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
+# 'collection/copy' is the variant without an id where both exist; a few names have two parts.
+_ACTION = re.compile(r"^(?:collection/)?[A-Za-z][A-Za-z0-9]*(?:/[A-Za-z][A-Za-z0-9]*)?$")
+
+
+def is_deleting(action: str) -> bool:
+    name = action.rsplit("/", 1)[-1]
+    return "delete" in name.lower() or name.startswith("remove")
 
 
 def check_entity(name: str, operation: str) -> str:
@@ -89,20 +95,22 @@ def check_page_size(n: int) -> int:
     return n
 
 
-def check_action(entity: str, action: str) -> dict:
-    """Look up an action such as salesOrder/createSalesInvoice in the catalogue. Delete-like actions are refused."""
+def check_action(entity: str, action: str, allow_delete: bool = False) -> dict:
+    """Look up an action such as salesOrder/createSalesInvoice in the catalogue. Deleting actions need allow_delete."""
     ent = entities().get(entity) if isinstance(entity, str) else None
     if ent is None:
         raise ValidationError(f"unknown entity {entity!r}; call weclapp_entities for the list")
     if not isinstance(action, str) or not _ACTION.match(action) or action not in ent.get("actions", {}):
         raise ValidationError(f"unknown action {action!r} for {entity!r}; weclapp_entities lists the available actions")
-    if action in _BLOCKED_ACTIONS or "delete" in action.lower() or action.startswith("remove"):
-        raise ValidationError(f"action {action!r} is not available through this server (it deletes or reconfigures data)")
+    if action in _BLOCKED_ACTIONS:
+        raise ValidationError(f"action {action!r} is not available through this server (it reconfigures the system)")
+    if is_deleting(action) and not allow_delete:
+        raise ValidationError(f"action {action!r} deletes data; deleting is switched off on this server")
     return ent["actions"][action]
 
 
-def check_action_query(entity: str, action: str, params: dict | None) -> dict[str, str]:
-    allowed = set(check_action(entity, action)["query"])
+def check_action_query(entity: str, action: str, params: dict | None, allow_delete: bool = False) -> dict[str, str]:
+    allowed = set(check_action(entity, action, allow_delete)["query"])
     out: dict[str, str] = {}
     for key, value in (params or {}).items():
         if key not in allowed:

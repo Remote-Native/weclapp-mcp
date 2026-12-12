@@ -29,6 +29,7 @@ class Settings:
     write_enabled: bool
     host: str
     history_db: str
+    delete_enabled: bool = False
 
 
 def load_settings() -> Settings:
@@ -41,6 +42,7 @@ def load_settings() -> Settings:
         write_enabled=env.get("WECLAPP_WRITE") == "1",
         host=env.get("PUBLIC_HOST", "localhost"),
         history_db=env.get("WECLAPP_HISTORY_DB", ":memory:"),
+        delete_enabled=env.get("WECLAPP_DELETE") == "1",
     )
 
 
@@ -112,6 +114,7 @@ def build_app(
     http: httpx.AsyncClient | None = None,
     max_validations_per_minute: int = 30,
     history_db: str = ":memory:",
+    delete_enabled: bool = False,
 ):
     http = http or httpx.AsyncClient(timeout=60)
     mcp = build_server(
@@ -119,6 +122,7 @@ def build_app(
         write_enabled=write_enabled,
         allowed_hosts=[host, "localhost", "127.0.0.1", "testserver"],
         history=History(history_db),
+        delete_enabled=delete_enabled,
     )
     inner = mcp.streamable_http_app()
     check = TokenCheck(tenant, http, max_validations_per_minute)
@@ -155,7 +159,7 @@ def main() -> None:
 
     s = load_settings()
     uvicorn.run(
-        build_app(s.tenant, s.host, s.write_enabled, history_db=s.history_db),
+        build_app(s.tenant, s.host, s.write_enabled, history_db=s.history_db, delete_enabled=s.delete_enabled),
         host="0.0.0.0",
         port=8000,
         lifespan="on",
