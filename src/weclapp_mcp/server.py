@@ -1,5 +1,7 @@
 """MCP tools. Read-only unless write_enabled; there is deliberately no delete tool."""
 
+import contextlib
+import functools
 import json
 from typing import Any
 
@@ -7,6 +9,8 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from . import validation as v
+from .client import WeclappError, current_user
+from .history import History
 
 INSTRUCTIONS = (
     "Tools for the weclapp ERP REST API v2. Start with weclapp_entities, then weclapp_fields to see "
@@ -37,7 +41,72 @@ def _action_allowed(entity: str, action: str) -> bool:
     return True
 
 
-def build_server(client, write_enabled: bool = False, max_chars: int = 60000, allowed_hosts: list[str] | None = None) -> FastMCP:
+_HISTORY_MAX = 200
+_READ_TOOLS = {"weclapp_list", "weclapp_get", "weclapp_count"}
+
+
+def _kind(tool: str, kw: dict) -> str:
+    if tool == "weclapp_action":
+        try:
+            return "read" if v.check_action(kw.get("entity") or "", kw.get("action") or "")["method"] == "GET" else "write"
+        except v.ValidationError:
+            return "write"
+    return "read" if tool in _READ_TOOLS else "write"
+
+
+def _detail(kw: dict, status: int | None = None) -> dict | None:
+    """Names only: which fields were sent, which filters were used, which action ran. Never the values."""
+    detail: dict[str, Any] = {}
+    if isinstance(kw.get("body"), dict):
+        detail["fields"] = sorted(kw["body"])
+    if isinstance(kw.get("filters"), dict):
+        detail["filters"] = sorted(kw["filters"])
+    if kw.get("action"):
+        detail["action"] = str(kw["action"])[:60]
+    if status:
+        detail["http_status"] = status
+    return detail or None
+
+
+def _tracker(history: History | None):
+    """Decorator for the data tools: writes the call, its outcome and its error to the history, then returns the result as is."""
+    if history is None:
+        return lambda fn: fn
+
+    def track(fn):
+        tool = fn.__name__
+
+        @functools.wraps(fn)
+        async def wrapper(**kw):
+            kind = _kind(tool, kw)
+            fields = {
+                "user": current_user.get() or "unknown",
+                "tool": tool,
+                "entity": kw.get("entity") if isinstance(kw.get("entity"), str) else None,
+                "record_id": str(kw["id"])[:64] if kw.get("id") is not None else None,
+                "kind": kind,
+                "dry_run": kind == "write" and bool(kw.get("dry_run", True)),
+            }
+            try:
+                result = await fn(**kw)
+            except Exception as exc:
+                status = exc.status if isinstance(exc, WeclappError) else None
+                history.record(**fields, status="error", error=str(exc), detail=_detail(kw, status))
+                raise
+            if tool == "weclapp_create" and not fields["dry_run"]:
+                with contextlib.suppress(ValueError, AttributeError):  # a truncated result simply has no id to read
+                    fields["record_id"] = str(json.loads(result).get("id") or "") or None
+            history.record(**fields, detail=_detail(kw))
+            return result
+
+        return wrapper
+
+    return track
+
+
+def build_server(
+    client, write_enabled: bool = False, max_chars: int = 60000, allowed_hosts: list[str] | None = None, history: History | None = None
+) -> FastMCP:
     security = None
     if allowed_hosts:
         security = TransportSecuritySettings(
@@ -45,6 +114,7 @@ def build_server(client, write_enabled: bool = False, max_chars: int = 60000, al
             allowed_hosts=allowed_hosts,
             allowed_origins=[f"https://{h}" for h in allowed_hosts],
         )
+    track = _tracker(history)
     mcp = FastMCP("weclapp MCP", instructions=INSTRUCTIONS, stateless_http=True, json_response=True, transport_security=security)
 
     @mcp.tool()
@@ -61,6 +131,7 @@ def build_server(client, write_enabled: bool = False, max_chars: int = 60000, al
         return _dump({"entity": entity, "fields": v.entities()[entity]["fields"]}, max_chars)
 
     @mcp.tool()
+    @track
     async def weclapp_list(
         entity: str,
         filters: dict | None = None,
@@ -88,6 +159,7 @@ def build_server(client, write_enabled: bool = False, max_chars: int = 60000, al
         return _dump(await client.request("GET", f"/{entity}", params=params), max_chars)
 
     @mcp.tool()
+    @track
     async def weclapp_get(entity: str, id: str, properties: str | None = None, include_referenced: bool = False) -> str:
         """Read one record by id. include_referenced adds the records that ids point to."""
         v.check_entity(entity, "get")
@@ -99,12 +171,14 @@ def build_server(client, write_enabled: bool = False, max_chars: int = 60000, al
         return _dump(await client.request("GET", f"/{entity}/id/{v.check_id(id)}", params=params or None), max_chars)
 
     @mcp.tool()
+    @track
     async def weclapp_count(entity: str, filters: dict | None = None) -> str:
         """Count records matching the filters."""
         v.check_entity(entity, "count")
         return _dump(await client.request("GET", f"/{entity}/count", params=v.check_filters(filters) or None), max_chars)
 
     @mcp.tool()
+    @track
     async def weclapp_action(
         entity: str, action: str, id: str | None = None, params: dict | None = None, body: dict | None = None, dry_run: bool = True
     ) -> str:
@@ -136,6 +210,7 @@ def build_server(client, write_enabled: bool = False, max_chars: int = 60000, al
     if write_enabled:
 
         @mcp.tool()
+        @track
         async def weclapp_create(entity: str, body: dict, dry_run: bool = True) -> str:
             """Create a record. dry_run=True (default) only validates; set dry_run=false to really create."""
             v.check_entity(entity, "create")
@@ -143,6 +218,7 @@ def build_server(client, write_enabled: bool = False, max_chars: int = 60000, al
             return _dump(await client.request("POST", f"/{entity}", params=params, json=body), max_chars)
 
         @mcp.tool()
+        @track
         async def weclapp_update(entity: str, id: str, body: dict, dry_run: bool = True) -> str:
             """Partially update a record (only the fields in body change). dry_run=True by default."""
             v.check_entity(entity, "update")
@@ -150,5 +226,27 @@ def build_server(client, write_enabled: bool = False, max_chars: int = 60000, al
             if dry_run:
                 params["dryRun"] = "true"
             return _dump(await client.request("PUT", f"/{entity}/id/{v.check_id(id)}", params=params, json=body), max_chars)
+
+    if history is not None:
+
+        @mcp.tool()
+        async def weclapp_history(
+            limit: int = 50,
+            entity: str | None = None,
+            record_id: str | None = None,
+            user: str | None = None,
+            include_reads: bool = False,
+            include_dry_runs: bool = False,
+            only_errors: bool = False,
+            before_id: int | None = None,
+        ) -> str:
+            """What was done through this server and by whom, newest first: every change (create, update, action) and every
+            failed call with its reason. Reads and dry runs are left out unless asked for. Filter by entity, record_id or user;
+            for the next page pass the smallest id you have as before_id. It lists field names, filter names, ids and errors,
+            never values. Everyone who can use this server sees the same history. Changes made in weclapp itself are not in it."""
+            rows = history.query(
+                max(1, min(limit, _HISTORY_MAX)), entity, record_id, user, include_reads, include_dry_runs, only_errors, before_id
+            )
+            return _dump({"events": rows, "note": "Only calls made through this server are listed."}, max_chars)
 
     return mcp
