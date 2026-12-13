@@ -1,15 +1,22 @@
 """MCP tools. Read-only unless write_enabled; there is deliberately no delete tool."""
 
+import base64
 import contextlib
 import functools
+import hashlib
 import json
+import logging
+import mimetypes
 from typing import Any
+from urllib.parse import quote
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import BlobResourceContents, ContentBlock, EmbeddedResource, ImageContent, TextContent, TextResourceContents
+from pydantic import AnyUrl
 
 from . import validation as v
-from .client import WeclappError, current_user
+from .client import RawResponse, WeclappError, current_user
 from .history import History
 
 INSTRUCTIONS = (
@@ -19,7 +26,10 @@ INSTRUCTIONS = (
     "(there is no 'lead' or 'contact' entity): customers have customerNumber, suppliers supplierNumber; "
     "a lead is a party with customer=false (leadStatus NEW, QUALIFIED, ...); a contact person is partyType PERSON with "
     "parentPartyId = the company's id. Always run weclapp_create with dry_run=true first. Dates are Unix milliseconds. "
-    "Workflow steps such as turning an order into an invoice are actions: see 'actions' in weclapp_entities and use weclapp_action."
+    "Workflow steps such as turning an order into an invoice are actions: see 'actions' in weclapp_entities and use weclapp_action. "
+    "PDFs, images and other files (download a quotation PDF, upload an article image or a document) go through weclapp_file; "
+    "see 'files' in weclapp_entities. Deleting is only possible where the server has delete mode on (weclapp_delete); "
+    "preview with dry_run=true and get the user's explicit confirmation before deleting anything."
 )
 
 
@@ -33,12 +43,60 @@ def _dump(data: Any, max_chars: int) -> str:
     )
 
 
-def _action_allowed(entity: str, action: str) -> bool:
+def _action_allowed(entity: str, action: str, allow_delete: bool) -> bool:
     try:
-        v.check_action(entity, action)
+        v.check_action(entity, action, allow_delete)
     except v.ValidationError:
         return False
     return True
+
+
+_PREVIEW_FIELDS = 15
+_SHOWABLE_IMAGES = {"image/png", "image/jpeg", "image/gif", "image/webp"}  # what Claude displays; others go as a file
+
+
+def _preview(record: Any) -> dict:
+    """The plain fields of a record (no lists or nested objects), to show what a delete would remove."""
+    if not isinstance(record, dict):
+        return {}
+    plain = {k: val for k, val in record.items() if isinstance(val, (str, int, float, bool))}
+    return dict(list(plain.items())[:_PREVIEW_FIELDS])
+
+
+def _file_blocks(raw: RawResponse, uri: str, max_bytes: int) -> list[ContentBlock]:
+    meta: dict[str, Any] = {"filename": raw.filename, "content_type": raw.content_type, "bytes": len(raw.content)}
+    if len(raw.content) > max_bytes:
+        meta["note"] = f"the file is too large to return here (limit {max_bytes} bytes); download it in weclapp"
+        return [TextContent(type="text", text=json.dumps(meta, ensure_ascii=False))]
+    blocks: list[ContentBlock] = [TextContent(type="text", text=json.dumps(meta, ensure_ascii=False))]
+    data = base64.b64encode(raw.content).decode()
+    if raw.content_type in _SHOWABLE_IMAGES:
+        blocks.append(ImageContent(type="image", data=data, mimeType=raw.content_type))
+    elif raw.content_type.startswith("text/") or raw.content_type == "application/json":
+        text = raw.content.decode("utf-8", errors="replace")
+        blocks.append(
+            EmbeddedResource(type="resource", resource=TextResourceContents(uri=AnyUrl(uri), mimeType=raw.content_type, text=text))
+        )
+    else:
+        blocks.append(
+            EmbeddedResource(type="resource", resource=BlobResourceContents(uri=AnyUrl(uri), mimeType=raw.content_type, blob=data))
+        )
+    return blocks
+
+
+def _decode_upload(file_base64: str | None, max_bytes: int) -> bytes:
+    if not file_base64:
+        raise v.ValidationError("this action uploads a file: pass its content as file_base64 (and its name as filename)")
+    file_base64 = "".join(file_base64.split())  # line-wrapped base64 (MIME style) is fine
+    if len(file_base64) > max_bytes * 4 // 3 + 4:
+        raise v.ValidationError(f"the file is larger than {max_bytes} bytes")
+    try:
+        data = base64.b64decode(file_base64, validate=True)
+    except ValueError:
+        raise v.ValidationError("file_base64 is not valid base64") from None
+    if len(data) > max_bytes:
+        raise v.ValidationError(f"the file is larger than {max_bytes} bytes")
+    return data
 
 
 _HISTORY_MAX = 200
@@ -46,9 +104,9 @@ _READ_TOOLS = {"weclapp_list", "weclapp_get", "weclapp_count"}
 
 
 def _kind(tool: str, kw: dict) -> str:
-    if tool == "weclapp_action":
+    if tool in ("weclapp_action", "weclapp_file"):
         try:
-            return "read" if v.check_action(kw.get("entity") or "", kw.get("action") or "")["method"] == "GET" else "write"
+            return "read" if v.check_action(kw.get("entity") or "", kw.get("action") or "", True)["method"] == "GET" else "write"
         except v.ValidationError:
             return "write"
     return "read" if tool in _READ_TOOLS else "write"
@@ -66,6 +124,14 @@ def _detail(kw: dict, status: int | None = None) -> dict | None:
     if status:
         detail["http_status"] = status
     return detail or None
+
+
+def _safe_record(history: History, **row) -> None:
+    """The history is a record of what happened, never a reason for a call to fail or to report a different error."""
+    try:
+        history.record(**row)
+    except Exception:  # noqa: BLE001 - any storage failure (disk full, locked, read-only) is only logged
+        logging.getLogger(__name__).exception("could not write the history entry")
 
 
 def _tracker(history: History | None):
@@ -91,12 +157,12 @@ def _tracker(history: History | None):
                 result = await fn(**kw)
             except Exception as exc:
                 status = exc.status if isinstance(exc, WeclappError) else None
-                history.record(**fields, status="error", error=str(exc), detail=_detail(kw, status))
+                _safe_record(history, **fields, status="error", error=str(exc), detail=_detail(kw, status))
                 raise
             if tool == "weclapp_create" and not fields["dry_run"]:
                 with contextlib.suppress(ValueError, AttributeError):  # a truncated result simply has no id to read
                     fields["record_id"] = str(json.loads(result).get("id") or "") or None
-            history.record(**fields, detail=_detail(kw))
+            _safe_record(history, **fields, detail=_detail(kw))
             return result
 
         return wrapper
@@ -105,8 +171,15 @@ def _tracker(history: History | None):
 
 
 def build_server(
-    client, write_enabled: bool = False, max_chars: int = 60000, allowed_hosts: list[str] | None = None, history: History | None = None
+    client,
+    write_enabled: bool = False,
+    max_chars: int = 60000,
+    allowed_hosts: list[str] | None = None,
+    history: History | None = None,
+    delete_enabled: bool = False,
+    max_file_bytes: int = 3_000_000,
 ) -> FastMCP:
+    can_delete = write_enabled and delete_enabled
     security = None
     if allowed_hosts:
         security = TransportSecuritySettings(
@@ -119,10 +192,25 @@ def build_server(
 
     @mcp.tool()
     async def weclapp_entities() -> str:
-        """List the weclapp entities and what each supports (list, get, count, create, update)."""
-        ents = {n: [op for op in ("list", "get", "count", "create", "update") if e[op]] for n, e in v.entities().items()}
-        actions = {n: sorted(a for a in e["actions"] if _action_allowed(n, a)) for n, e in v.entities().items() if e.get("actions")}
-        return _dump({"entities": ents, "actions": {n: a for n, a in actions.items() if a}}, max_chars)
+        """List the weclapp entities and what each supports (list, get, count, create, update), the workflow actions
+        (weclapp_action), the file endpoints (weclapp_file) and, in delete mode, which entities can be deleted."""
+        cat = v.entities()
+        ents = {n: [op for op in ("list", "get", "count", "create", "update") if e[op]] for n, e in cat.items()}
+
+        def pick(files: bool) -> dict:
+            out = {}
+            for n, e in cat.items():
+                names = sorted(
+                    a for a, s in e.get("actions", {}).items() if bool(s.get("file")) == files and _action_allowed(n, a, can_delete)
+                )
+                if names:
+                    out[n] = names
+            return out
+
+        result: dict[str, Any] = {"entities": ents, "actions": pick(False), "files": pick(True)}
+        if can_delete:
+            result["deletable"] = sorted(n for n, e in cat.items() if e.get("delete"))
+        return _dump(result, max_chars)
 
     @mcp.tool()
     async def weclapp_fields(entity: str) -> str:
@@ -185,17 +273,20 @@ def build_server(
         """Run a weclapp workflow action, for example entity 'salesOrder', action 'createSalesInvoice', id '123'.
         weclapp_entities lists the actions per entity. Read-only actions (GET) run directly. Actions that change
         data need write mode and, like create and update, only preview (dry_run=true, nothing is sent) until dry_run=false.
-        params are the documented query parameters. No delete actions; PDF, image and file endpoints are not supported."""
-        spec = v.check_action(entity, action)
+        params are the documented query parameters. Deleting actions only work in delete mode. PDF, image and file
+        endpoints are in weclapp_file."""
+        spec = v.check_action(entity, action, can_delete)
+        if spec.get("file"):
+            raise v.ValidationError(f"action {action!r} sends or returns a file: use weclapp_file")
         if spec["scope"] == "id":
             if id is None:
                 raise v.ValidationError(f"action {action!r} needs an id")
-            path = f"/{entity}/id/{v.check_id(id)}/{action}"
+            path = f"/{entity}/id/{v.check_id(id)}/{spec.get('name', action)}"
         else:
             if id is not None:
                 raise v.ValidationError(f"action {action!r} takes no id")
-            path = f"/{entity}/{action}"
-        query = v.check_action_query(entity, action, params) or None
+            path = f"/{entity}/{spec.get('name', action)}"
+        query = v.check_action_query(entity, action, params, can_delete) or None
         if spec["method"] == "GET":
             return _dump(await client.request("GET", path, params=query), max_chars)
         if not write_enabled:
@@ -206,6 +297,88 @@ def build_server(
                 max_chars,
             )
         return _dump(await client.request("POST", path, params=query, json=body), max_chars)
+
+    @mcp.tool(structured_output=False)
+    @track
+    async def weclapp_file(
+        entity: str,
+        action: str,
+        id: str | None = None,
+        params: dict | None = None,
+        body: dict | None = None,
+        file_base64: str | None = None,
+        filename: str | None = None,
+        dry_run: bool = True,
+    ) -> list[ContentBlock]:
+        """Download or upload files: PDFs, images, labels, CSV exports and documents. 'files' in weclapp_entities
+        lists them, for example quotation/downloadLatestQuotationPdf (id = the quotation), article/uploadArticleImage
+        (params name), document/collection/upload (params entityName, entityId, name). Downloads that only read (GET)
+        run directly and return the file. Creating a PDF (POST) and every upload need write mode and only preview until
+        dry_run=false. Uploads take the content as file_base64 plus filename; only small files are practical this way."""
+        spec = v.check_action(entity, action, can_delete)
+        kind = spec.get("file")
+        if not kind:
+            raise v.ValidationError(f"action {action!r} works with JSON, not files: use weclapp_action")
+        name = spec.get("name", action)
+        if spec["scope"] == "id":
+            if id is None:
+                raise v.ValidationError(f"action {action!r} needs an id")
+            path = f"/{entity}/id/{v.check_id(id)}/{name}"
+        else:
+            if id is not None:
+                raise v.ValidationError(f"action {action!r} takes no id")
+            path = f"/{entity}/{name}"
+        query = v.check_action_query(entity, action, params, can_delete) or None
+        uri = f"weclapp://{entity}/{quote(id or 'all', safe='')}/{quote(name, safe='')}"
+        if kind == "out" and spec["method"] == "GET":
+            if file_base64 is not None:
+                raise v.ValidationError(f"action {action!r} downloads a file and takes no file_base64")
+            return _file_blocks(await client.request("GET", path, params=query, raw=True), uri, max_file_bytes)
+        if not write_enabled:
+            raise v.ValidationError("this action changes data and write mode is off on this server")
+        if kind == "out":
+            if file_base64 is not None:
+                raise v.ValidationError(f"action {action!r} creates a file and takes no file_base64")
+            if dry_run:
+                preview = {
+                    "dry_run": True,
+                    "would_call": f"POST {path}",
+                    "params": query,
+                    "body": body,
+                    "hint": "set dry_run=false to run it",
+                }
+                return [TextContent(type="text", text=_dump(preview, max_chars))]
+            return _file_blocks(await client.request("POST", path, params=query, json=body, raw=True), uri, max_file_bytes)
+        data = _decode_upload(file_base64, max_file_bytes)
+        fname = (filename or "upload")[:200]
+        ctype = mimetypes.guess_type(fname)[0] or "application/octet-stream"
+        if dry_run:
+            info = {"filename": fname, "content_type": ctype, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            preview = {"dry_run": True, "would_call": f"POST {path}", "params": query, "file": info, "hint": "set dry_run=false to upload"}
+            return [TextContent(type="text", text=_dump(preview, max_chars))]
+        if kind == "multipart":
+            result = await client.request("POST", path, params=query, files={"filename": (fname, data, ctype)})
+        else:
+            result = await client.request("POST", path, params=query, content=data, content_type=ctype)
+        return [TextContent(type="text", text=_dump(result, max_chars))]
+
+    if can_delete:
+
+        @mcp.tool()
+        @track
+        async def weclapp_delete(entity: str, id: str, dry_run: bool = True) -> str:
+            """Delete a record. This cannot be undone. dry_run=true (default) shows the record and lets weclapp check
+            whether it could be deleted, without deleting. Show that to the user and delete (dry_run=false) only after
+            they have explicitly confirmed this record. 'deletable' in weclapp_entities lists what can be deleted."""
+            v.check_entity(entity, "delete")
+            path = f"/{entity}/id/{v.check_id(id)}"
+            if dry_run:
+                record = await client.request("GET", path)
+                await client.request("DELETE", path, params={"dryRun": "true"})
+                preview = {"dry_run": True, "would_delete": _preview(record), "check": "weclapp accepted the delete in dry-run mode"}
+                return _dump({**preview, "hint": "after the user confirms, set dry_run=false to delete; this cannot be undone"}, max_chars)
+            await client.request("DELETE", path)
+            return _dump({"deleted": True, "entity": entity, "id": id}, max_chars)
 
     if write_enabled:
 

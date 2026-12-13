@@ -126,3 +126,70 @@ async def test_a_read_is_retried_after_a_gateway_error():
         return httpx.Response(503) if calls["n"] < 2 else httpx.Response(200, json={"ok": 1})
 
     assert await make(handler).request("GET", "/party") == {"ok": 1}
+
+
+async def test_raw_download_returns_bytes_type_and_file_name():
+    def handler(req):
+        return httpx.Response(
+            200,
+            content=b"%PDF-1",
+            headers={"content-type": "application/pdf", "content-disposition": 'attachment; filename="Angebot 7.pdf"'},
+        )
+
+    from weclapp_mcp.client import RawResponse
+
+    out = await make(handler).request("GET", "/quotation/id/1/downloadLatestQuotationPdf", raw=True)
+    assert out == RawResponse(b"%PDF-1", "application/pdf", "Angebot 7.pdf")
+
+
+async def test_raw_download_of_an_error_is_still_an_error():
+    with pytest.raises(WeclappError, match="404"):
+        await make(lambda req: httpx.Response(404, json={"detail": "nicht da"})).request("GET", "/x", raw=True)
+
+
+async def test_upload_sends_bytes_with_the_given_content_type_and_multipart_sends_files():
+    seen = []
+
+    def handler(req):
+        seen.append((req.headers["content-type"], req.content))
+        return httpx.Response(200, json={"id": "1"})
+
+    c = make(handler)
+    await c.request("POST", "/article/id/1/uploadArticleImage", params={"name": "a"}, content=b"PNGDATA", content_type="image/png")
+    await c.request("POST", "/purchaseInvoice/x", files={"filename": ("r.xml", b"<x/>", "application/xml")})
+    assert seen[0] == ("image/png", b"PNGDATA") and seen[1][0].startswith("multipart/form-data") and b"<x/>" in seen[1][1]
+
+
+async def test_an_empty_delete_response_is_not_an_error_and_a_failed_delete_is_not_retried():
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        return httpx.Response(204)
+
+    assert await make(handler).request("DELETE", "/party/id/1") == {"text": ""}
+    calls["n"] = 0
+
+    def gateway(req):
+        calls["n"] += 1
+        return httpx.Response(502)
+
+    with pytest.raises(WeclappError):
+        await make(gateway).request("DELETE", "/party/id/1")
+    assert calls["n"] == 1
+
+
+@pytest.mark.parametrize(
+    "disposition,name",
+    [
+        ("attachment; filename*=UTF-8''Angebot%20M%C3%BCller.pdf", "Angebot Müller.pdf"),
+        ("attachment; filename=\"a.pdf\"; filename*=UTF-8''b%20c.pdf", "b c.pdf"),
+        ('inline; filename="Angebot 7.pdf"', "Angebot 7.pdf"),
+        ("inline", None),
+    ],
+)
+async def test_file_names_from_content_disposition(disposition, name):
+    from weclapp_mcp.client import RawResponse
+
+    handler = lambda req: httpx.Response(200, content=b"x", headers={"content-type": "application/pdf", "content-disposition": disposition})  # noqa: E731
+    assert await make(handler).request("GET", "/x", raw=True) == RawResponse(b"x", "application/pdf", name)

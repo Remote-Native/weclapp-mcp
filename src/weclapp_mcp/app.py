@@ -29,6 +29,7 @@ class Settings:
     write_enabled: bool
     host: str
     history_db: str
+    delete_enabled: bool = False
 
 
 def load_settings() -> Settings:
@@ -41,21 +42,22 @@ def load_settings() -> Settings:
         write_enabled=env.get("WECLAPP_WRITE") == "1",
         host=env.get("PUBLIC_HOST", "localhost"),
         history_db=env.get("WECLAPP_HISTORY_DB", ":memory:"),
+        delete_enabled=env.get("WECLAPP_DELETE") == "1",
     )
 
 
 class TokenCheck:
     """Asks weclapp whether a token is accepted. Valid tokens are cached by hash; attempts are rate limited."""
 
-    def __init__(self, tenant: str, http: httpx.AsyncClient, max_per_minute: int):
-        self._tenant, self._http, self._max = tenant, http, max_per_minute
+    def __init__(self, tenant: str, http: httpx.AsyncClient, max_per_minute: int, clock=time.monotonic):
+        self._tenant, self._http, self._max, self._clock = tenant, http, max_per_minute, clock
         self._valid: dict[str, float] = {}
         self._label: dict[str, str] = {}
         self._attempts: dict[str, deque[float]] = {}
 
     async def __call__(self, token: str, client: str = "?") -> str:
         """Returns 'ok', 'invalid', 'limited' or 'down'."""
-        now = time.monotonic()
+        now = self._clock()
         key = hashlib.sha256(token.encode()).hexdigest()
         if self._valid.get(key, 0) > now:
             return "ok"
@@ -74,6 +76,7 @@ class TokenCheck:
             if exc.status != 403:  # 403 = valid token that merely lacks rights on this entity
                 return "down"
         self._valid = {k: t for k, t in self._valid.items() if t > now}
+        self._label = {k: name for k, name in self._label.items() if k in self._valid}  # names leave with their tokens
         self._valid[key] = now + _CACHE_SECONDS
         self._label[key] = await self._who(token)
         return "ok"
@@ -112,6 +115,7 @@ def build_app(
     http: httpx.AsyncClient | None = None,
     max_validations_per_minute: int = 30,
     history_db: str = ":memory:",
+    delete_enabled: bool = False,
 ):
     http = http or httpx.AsyncClient(timeout=60)
     mcp = build_server(
@@ -119,6 +123,7 @@ def build_app(
         write_enabled=write_enabled,
         allowed_hosts=[host, "localhost", "127.0.0.1", "testserver"],
         history=History(history_db),
+        delete_enabled=delete_enabled,
     )
     inner = mcp.streamable_http_app()
     check = TokenCheck(tenant, http, max_validations_per_minute)
@@ -155,7 +160,7 @@ def main() -> None:
 
     s = load_settings()
     uvicorn.run(
-        build_app(s.tenant, s.host, s.write_enabled, history_db=s.history_db),
+        build_app(s.tenant, s.host, s.write_enabled, history_db=s.history_db, delete_enabled=s.delete_enabled),
         host="0.0.0.0",
         port=8000,
         lifespan="on",

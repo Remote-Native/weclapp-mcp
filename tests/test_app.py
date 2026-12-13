@@ -149,6 +149,7 @@ def test_end_to_end_tools_list_and_bad_entity():
             "weclapp_get",
             "weclapp_count",
             "weclapp_action",
+            "weclapp_file",
             "weclapp_history",
         }
         r = c.post(
@@ -228,3 +229,31 @@ def test_history_database_comes_from_the_environment(monkeypatch):
     assert load_settings().history_db == ":memory:"
     monkeypatch.setenv("WECLAPP_HISTORY_DB", "/data/history.db")
     assert load_settings().history_db == "/data/history.db"
+
+
+def test_delete_mode_comes_from_the_environment_and_adds_the_delete_tool(monkeypatch):
+    monkeypatch.setenv("WECLAPP_TENANT", "acme")
+    assert load_settings().delete_enabled is False
+    monkeypatch.setenv("WECLAPP_DELETE", "1")
+    assert load_settings().delete_enabled is True
+
+    def names(**kw):
+        http = httpx.AsyncClient(transport=httpx.MockTransport(Weclapp()))
+        app = build_app("acme", host="micfil.remote-native.com", http=http, **kw)
+        with TestClient(app, base_url="http://localhost") as c:
+            r = c.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=auth("tok-aaaaaaaa"))
+            return {t["name"] for t in r.json()["result"]["tools"]}
+
+    assert "weclapp_delete" in names(write_enabled=True, delete_enabled=True)
+    assert "weclapp_delete" not in names(write_enabled=True)
+
+
+async def test_user_names_are_forgotten_with_the_token_cache():
+    from weclapp_mcp.app import TokenCheck
+
+    clock = [0.0]
+    check = TokenCheck("acme", httpx.AsyncClient(transport=httpx.MockTransport(Weclapp())), 30, clock=lambda: clock[0])
+    assert await check("tok-aaaaaaaa") == "ok"
+    clock[0] += 10_000
+    assert await check("tok-bbbbbbbb") == "ok"
+    assert len(check._label) == 1
