@@ -66,6 +66,8 @@ class WeclappClient:
 
 # The caller's own weclapp token for the request being served; set by the ASGI layer.
 current_token: ContextVar[str | None] = ContextVar("weclapp_token", default=None)
+# Who that is (weclapp user name), for the history only; set next to the token.
+current_user: ContextVar[str | None] = ContextVar("weclapp_user", default=None)
 
 
 class UserClient:

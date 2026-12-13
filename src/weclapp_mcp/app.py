@@ -15,7 +15,8 @@ from dataclasses import dataclass
 import httpx
 from starlette.responses import PlainTextResponse
 
-from .client import TENANT, UserClient, WeclappClient, WeclappError, current_token
+from .client import TENANT, UserClient, WeclappClient, WeclappError, current_token, current_user
+from .history import History
 from .server import build_server
 
 _TOKEN = re.compile(r"^[A-Za-z0-9._~+/=-]{8,200}$")
@@ -27,6 +28,7 @@ class Settings:
     tenant: str
     write_enabled: bool
     host: str
+    history_db: str
 
 
 def load_settings() -> Settings:
@@ -34,7 +36,12 @@ def load_settings() -> Settings:
     tenant = env.get("WECLAPP_TENANT", "")
     if not TENANT.match(tenant):
         sys.exit("WECLAPP_TENANT must be the weclapp sub-domain (lowercase letters, digits, '-')")
-    return Settings(tenant=tenant, write_enabled=env.get("WECLAPP_WRITE") == "1", host=env.get("PUBLIC_HOST", "localhost"))
+    return Settings(
+        tenant=tenant,
+        write_enabled=env.get("WECLAPP_WRITE") == "1",
+        host=env.get("PUBLIC_HOST", "localhost"),
+        history_db=env.get("WECLAPP_HISTORY_DB", ":memory:"),
+    )
 
 
 class TokenCheck:
@@ -43,6 +50,7 @@ class TokenCheck:
     def __init__(self, tenant: str, http: httpx.AsyncClient, max_per_minute: int):
         self._tenant, self._http, self._max = tenant, http, max_per_minute
         self._valid: dict[str, float] = {}
+        self._label: dict[str, str] = {}
         self._attempts: dict[str, deque[float]] = {}
 
     async def __call__(self, token: str, client: str = "?") -> str:
@@ -67,7 +75,19 @@ class TokenCheck:
                 return "down"
         self._valid = {k: t for k, t in self._valid.items() if t > now}
         self._valid[key] = now + _CACHE_SECONDS
+        self._label[key] = await self._who(token)
         return "ok"
+
+    async def _who(self, token: str) -> str:
+        """The weclapp user name behind a token, for the history. Best effort: a failure here never rejects the token."""
+        try:
+            me = await WeclappClient(self._tenant, token, http=self._http, retries=1).request("GET", "/user/currentUser")
+            return str(me.get("username") or me.get("email") or me.get("id") or "unknown")[:80] if isinstance(me, dict) else "unknown"
+        except WeclappError:
+            return "unknown"
+
+    def user_of(self, token: str) -> str:
+        return self._label.get(hashlib.sha256(token.encode()).hexdigest(), "unknown")
 
 
 _REJECT = {
@@ -86,10 +106,20 @@ def _bearer(headers) -> str | None:
 
 
 def build_app(
-    tenant: str, host: str, write_enabled: bool = False, http: httpx.AsyncClient | None = None, max_validations_per_minute: int = 30
+    tenant: str,
+    host: str,
+    write_enabled: bool = False,
+    http: httpx.AsyncClient | None = None,
+    max_validations_per_minute: int = 30,
+    history_db: str = ":memory:",
 ):
     http = http or httpx.AsyncClient(timeout=60)
-    mcp = build_server(UserClient(tenant, http), write_enabled=write_enabled, allowed_hosts=[host, "localhost", "127.0.0.1", "testserver"])
+    mcp = build_server(
+        UserClient(tenant, http),
+        write_enabled=write_enabled,
+        allowed_hosts=[host, "localhost", "127.0.0.1", "testserver"],
+        history=History(history_db),
+    )
     inner = mcp.streamable_http_app()
     check = TokenCheck(tenant, http, max_validations_per_minute)
 
@@ -108,11 +138,12 @@ def build_app(
                 headers = {"WWW-Authenticate": "Bearer"} if status == 401 else {}
                 await PlainTextResponse(text, status, headers)(scope, receive, send)
                 return
-            reset = current_token.set(token)
+            reset, reset_user = current_token.set(token), current_user.set(check.user_of(token or ""))
             try:
                 await inner(scope, receive, send)
             finally:
                 current_token.reset(reset)
+                current_user.reset(reset_user)
         else:
             await PlainTextResponse("not found", 404)(scope, receive, send)
 
@@ -124,7 +155,12 @@ def main() -> None:
 
     s = load_settings()
     uvicorn.run(
-        build_app(s.tenant, s.host, s.write_enabled), host="0.0.0.0", port=8000, lifespan="on", proxy_headers=True, forwarded_allow_ips="*"
+        build_app(s.tenant, s.host, s.write_enabled, history_db=s.history_db),
+        host="0.0.0.0",
+        port=8000,
+        lifespan="on",
+        proxy_headers=True,
+        forwarded_allow_ips="*",
     )
 
 
