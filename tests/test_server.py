@@ -36,7 +36,7 @@ async def tool_names(mcp):
 async def test_read_only_by_default_has_no_write_or_delete_tools():
     mcp = build_server(FakeClient(), write_enabled=False)
     n = await tool_names(mcp)
-    assert n == {"weclapp_entities", "weclapp_fields", "weclapp_list", "weclapp_get", "weclapp_count"}
+    assert n == {"weclapp_entities", "weclapp_fields", "weclapp_list", "weclapp_get", "weclapp_count", "weclapp_action"}
 
 
 async def test_write_tools_only_when_enabled_and_never_delete():
@@ -117,3 +117,60 @@ async def test_output_is_capped():
     c.response = {"result": ["x" * 1000] * 500}
     out = await call(build_server(c, False, max_chars=2000), "weclapp_list", {"entity": "party"})
     assert out["truncated"] is True and len(json.dumps(out)) < 4000
+
+
+async def test_action_tool_always_registered_but_post_needs_write():
+    n = await tool_names(build_server(FakeClient(), write_enabled=False))
+    assert "weclapp_action" in n
+
+
+async def test_get_action_runs_without_write_mode():
+    c = FakeClient()
+    await call(build_server(c, False), "weclapp_action", {"entity": "user", "action": "currentUser"})
+    assert c.calls == [("GET", "/user/currentUser", None, None)]
+
+
+async def test_post_action_refused_in_read_only_mode():
+    c = FakeClient()
+    with pytest.raises(Exception, match="write"):
+        await build_server(c, False).call_tool(
+            "weclapp_action", {"entity": "salesOrder", "action": "createSalesInvoice", "id": "1", "dry_run": False}
+        )
+    assert c.calls == []
+
+
+async def test_post_action_defaults_to_local_preview():
+    c = FakeClient()
+    out = await call(build_server(c, True), "weclapp_action", {"entity": "salesOrder", "action": "createSalesInvoice", "id": "5"})
+    assert c.calls == [] and out["dry_run"] is True and out["would_call"] == "POST /salesOrder/id/5/createSalesInvoice"
+
+
+async def test_post_action_executes_with_dry_run_false():
+    c = FakeClient()
+    await call(
+        build_server(c, True), "weclapp_action", {"entity": "quotation", "action": "accept", "id": "9", "body": {"a": 1}, "dry_run": False}
+    )
+    assert c.calls == [("POST", "/quotation/id/9/accept", None, {"a": 1})]
+
+
+async def test_action_scope_is_enforced():
+    c = FakeClient()
+    with pytest.raises(Exception, match="id"):
+        await build_server(c, True).call_tool("weclapp_action", {"entity": "salesOrder", "action": "createSalesInvoice", "dry_run": False})
+    with pytest.raises(Exception, match="no id"):
+        await build_server(c, False).call_tool("weclapp_action", {"entity": "user", "action": "currentUser", "id": "1"})
+    assert c.calls == []
+
+
+async def test_entities_lists_actions():
+    out = await call(build_server(FakeClient(), False), "weclapp_entities", {})
+    assert "createSalesInvoice" in out["actions"]["salesOrder"] and "softDelete" not in out["actions"].get("user", [])
+
+
+async def test_list_and_get_pass_referenced_entities_and_additional_properties():
+    c = FakeClient()
+    mcp = build_server(c, False)
+    await call(mcp, "weclapp_list", {"entity": "salesOrder", "include_referenced": True, "additional_properties": "currentSalesStage"})
+    await call(mcp, "weclapp_get", {"entity": "salesOrder", "id": "3", "include_referenced": True})
+    assert c.calls[0][2]["includeReferencedEntities"] == "true" and c.calls[0][2]["additionalProperties"] == "currentSalesStage"
+    assert c.calls[1][2] == {"includeReferencedEntities": "true"}

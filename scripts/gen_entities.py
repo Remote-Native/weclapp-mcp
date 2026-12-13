@@ -25,6 +25,45 @@ def collect_props(schemas: dict, node: dict, seen: frozenset = frozenset()) -> d
     return props
 
 
+def json_only(op: dict) -> bool:
+    """True when the operation takes and returns JSON only (PDF, image and multipart endpoints are not supported)."""
+    req = ((op.get("requestBody") or {}).get("content") or {}).keys()
+    res = {k for r in op.get("responses", {}).values() if isinstance(r, dict) for k in (r.get("content") or {})}
+    return set(req) <= {"application/json"} and res <= {"application/json"}
+
+
+def collect_actions(spec: dict) -> dict:
+    """Actions are the endpoints beyond list/get/count/create/update, e.g. /salesOrder/id/{id}/createSalesInvoice."""
+    params = spec["components"].get("parameters", {})
+    out: dict = {}
+    for path, ops in spec["paths"].items():
+        parts = path.strip("/").split("/")
+        if len(parts) == 1 or parts[1] == "count" or (len(parts) == 3 and parts[1] == "id"):
+            continue
+        if len(parts) == 4 and parts[1] == "id" and parts[2] == "{id}":
+            entity, action, scope = parts[0], parts[3], "id"
+        elif len(parts) == 2:
+            entity, action, scope = parts[0], parts[1], "collection"
+        else:
+            continue
+        for method in ("get", "post"):
+            op = ops.get(method)
+            if not op or not json_only(op):
+                continue
+            query = []
+            for p in op.get("parameters", []):
+                p = params[p["$ref"].rsplit("/", 1)[-1]] if "$ref" in p else p
+                if p.get("in") == "query":
+                    query.append(p["name"])
+            out.setdefault(entity, {})[action] = {
+                "method": method.upper(),
+                "scope": scope,
+                "body": "requestBody" in op,
+                "query": sorted(query),
+            }
+    return out
+
+
 def main(spec_path: str) -> None:
     spec = yaml.safe_load(Path(spec_path).read_text())
     schemas = spec["components"]["schemas"]
@@ -53,9 +92,15 @@ def main(spec_path: str) -> None:
             "count": has_count,
             "fields": props,
         }
+    for entity, actions in collect_actions(spec).items():
+        out.setdefault(entity, {"list": False, "create": False, "get": False, "update": False, "count": False, "fields": {}})["actions"] = (
+            actions
+        )
     dest = Path(__file__).parent.parent / "src" / "weclapp_mcp" / "entities.json"
     dest.write_text(json.dumps(out, separators=(",", ":"), sort_keys=True))
-    print(f"{len(out)} entities, {sum(len(e['fields']) for e in out.values())} fields -> {dest}")
+    fields = sum(len(e["fields"]) for e in out.values())
+    actions = sum(len(e.get("actions", {})) for e in out.values())
+    print(f"{len(out)} entities, {fields} fields, {actions} actions -> {dest}")
 
 
 if __name__ == "__main__":
